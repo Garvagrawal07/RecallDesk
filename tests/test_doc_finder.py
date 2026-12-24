@@ -1,0 +1,1493 @@
+"""Tests for DocFinder extraction, link summarization, Share server, and FTS5 search."""
+
+from __future__ import annotations
+
+import json
+import os
+import urllib.error
+import urllib.request
+import zipfile
+from pathlib import Path
+
+import openpyxl
+import pytest
+
+from doc_finder.database import DocumentDatabase
+from doc_finder.extractor import extract_document
+from doc_finder.indexer import import_link_inbox, sync_database
+from doc_finder.link_extractor import (
+    detect_platform,
+    parse_shared_input,
+    summarize_link_payload,
+    validate_public_http_url,
+)
+from doc_finder.share_server import ShareServerManager, save_link_from_payload
+
+
+def _create_sample_pdf(path: Path, text: str) -> None:
+    safe_text = text.replace("\\", "\\\\").replace("(", "\\(").replace(")", "\\)")
+    stream = f"BT /F1 12 Tf 50 750 Td ({safe_text}) Tj ET".encode("latin-1")
+    objects = [
+        b"1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n",
+        b"2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj\n",
+        b"3 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >> endobj\n",
+        f"4 0 obj << /Length {len(stream)} >> stream\n".encode("ascii") + stream + b"\nendstream endobj\n",
+        b"5 0 obj << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> endobj\n",
+    ]
+    out = bytearray(b"%PDF-1.4\n")
+    offsets = []
+    for obj in objects:
+        offsets.append(len(out))
+        out.extend(obj)
+    xref_pos = len(out)
+    out.extend(f"xref\n0 {len(objects) + 1}\n0000000000 65535 f \n".encode("ascii"))
+    for off in offsets:
+        out.extend(f"{off:010d} 00000 n \n".encode("ascii"))
+    out.extend(f"trailer << /Size {len(objects) + 1} /Root 1 0 R >>\nstartxref\n{xref_pos}\n%%EOF\n".encode("ascii"))
+    path.write_bytes(bytes(out))
+
+
+def _create_sample_docx(path: Path, paragraph_text: str) -> None:
+    xml = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+        f"<w:body><w:p><w:r><w:t>{paragraph_text}</w:t></w:r></w:p></w:body>"
+        "</w:document>"
+    )
+    with zipfile.ZipFile(path, "w") as zf:
+        zf.writestr("word/document.xml", xml)
+
+
+def _create_sample_xlsx(path: Path, sheet_name: str, rows: list[list[str]]) -> None:
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = sheet_name
+    for r in rows:
+        ws.append(r)
+    wb.save(path)
+
+
+def _backdate(path: Path, seconds: int = 20) -> None:
+    ts = path.stat().st_mtime - seconds
+    os.utime(path, (ts, ts))
+
+
+def test_extract_summarize_and_search_across_formats(tmp_path: Path) -> None:
+    study_dir = tmp_path / "Study" / "CA_Final"
+    study_dir.mkdir(parents=True)
+
+    pdf_file = study_dir / "gst_time_of_supply.pdf"
+    _create_sample_pdf(
+        pdf_file,
+        "Time of supply under Section 12 of CGST Act governs reverse charge liability on goods.",
+    )
+    _backdate(pdf_file)
+
+    docx_file = study_dir / "audit_sa600.docx"
+    _create_sample_docx(
+        docx_file,
+        "SA 600 covers using the work of another auditor during group financial statement audits.",
+    )
+    _backdate(docx_file)
+
+    xlsx_file = study_dir / "tds_rates.xlsx"
+    _create_sample_xlsx(
+        xlsx_file,
+        "Rates",
+        [["Section", "Description", "Rate"], ["194J", "Professional Fees", "10%"]],
+    )
+    _backdate(xlsx_file)
+
+    html_file = study_dir / "derivatives.html"
+    html_file.write_text(
+        "<html><head><title>CFA Derivatives</title></head>"
+        "<body><p>Put-call parity connects European call options, put options, and risk-free bonds.</p></body></html>",
+        encoding="utf-8",
+    )
+    _backdate(html_file)
+
+    db = DocumentDatabase(tmp_path / "test.db")
+    for f in db.get_watch_folders():
+        db.remove_watch_folder(f)
+    db.add_watch_folder(str(study_dir))
+
+    stats = sync_database(db, inbox_dir=tmp_path / "inbox_links")
+    assert stats.added_or_updated == 4
+    assert stats.errors == 0
+
+    pdf_hits = db.search("reverse charge liability", ext_group="PDF")
+    assert len(pdf_hits) == 1
+    assert pdf_hits[0].filename == "gst_time_of_supply.pdf"
+    assert "Time of supply" in pdf_hits[0].description
+
+    docx_hits = db.search("group auditing", ext_group="Word / ePub / PPT")
+    assert len(docx_hits) == 1
+    assert docx_hits[0].filename == "audit_sa600.docx"
+
+    xlsx_hits = db.search("194J professional", ext_group="Excel")
+    assert len(xlsx_hits) == 1
+
+    html_hits = db.search("put-call parity")
+    assert len(html_hits) == 1
+    assert "CFA Derivatives" in html_hits[0].description
+
+    db.update_user_notes(html_hits[0].doc_id, "revision_priority_1")
+    assert len(db.search("revision_priority_1")) == 1
+
+    assert sync_database(db, inbox_dir=tmp_path / "inbox_links").added_or_updated == 0
+
+    docx_file.unlink()
+    stats3 = sync_database(db, inbox_dir=tmp_path / "inbox_links")
+    assert stats3.removed == 1
+    assert db.search("group auditing") == []
+
+
+def test_parse_shared_input_and_link_summarization(tmp_path: Path) -> None:
+    url, note = parse_shared_input(
+        "Check this reel on GST blocked credit https://www.instagram.com/reel/ABC123/?igsh=xyz123"
+    )
+    assert url == "https://www.instagram.com/reel/ABC123"
+    assert "GST blocked credit" in note
+    assert detect_platform(url) == "Instagram"
+    assert detect_platform("https://youtube.com/shorts/xyz?si=99") == "YouTube"
+    assert detect_platform("https://www.linkedin.com/posts/garv_ca-final-tips-activity-123/") == "LinkedIn"
+
+    # Login wall text must be ignored while keeping useful summary
+    ig_link = summarize_link_payload(
+        url=url,
+        platform="Instagram",
+        title="Login • Instagram",
+        author="@taxguru",
+        body_text="Login • Instagram",
+        shared_note="Section 17(5) blocked credit on motor vehicles",
+        fetch_note="Instagram required login",
+    )
+    assert "Login" not in ig_link.description
+    assert "Section 17(5)" in ig_link.description
+    assert "blocked" in ig_link.keywords
+
+    yt_link = summarize_link_payload(
+        url="https://youtube.com/shorts/dcf123",
+        platform="YouTube",
+        title="DCF Terminal Value Explained in 60s",
+        author="Aswath Finance",
+        body_text="Terminal value uses Gordon Growth formula dividing next year cash flow by WACC minus g.",
+        shared_note="",
+        fetch_note="Fetched transcript",
+    )
+
+    db = DocumentDatabase(tmp_path / "links.db")
+    for f in db.get_watch_folders():
+        db.remove_watch_folder(f)
+
+    # Add a PDF alongside links to test unified search
+    pdf_path = tmp_path / "dcf_notes.pdf"
+    _create_sample_pdf(pdf_path, "Discounted cash flow valuation uses WACC and terminal value.")
+    _backdate(pdf_path)
+    db.add_watch_folder(str(tmp_path))
+    sync_database(db, inbox_dir=tmp_path / "inbox_links")
+
+    db.upsert_link(
+        url=ig_link.url,
+        platform=ig_link.platform,
+        title=ig_link.title,
+        author=ig_link.author,
+        description=ig_link.description,
+        keywords=ig_link.keywords,
+        content=ig_link.content,
+        user_notes="section 17(5)",
+    )
+    yt_id = db.upsert_link(
+        url=yt_link.url,
+        platform=yt_link.platform,
+        title=yt_link.title,
+        author=yt_link.author,
+        description=yt_link.description,
+        keywords=yt_link.keywords,
+        content=yt_link.content,
+    )
+
+    # Unified search finds both the PDF and the YouTube Short!
+    all_hits = db.search("terminal value WACC", source_filter="All Sources")
+    assert {r.is_link for r in all_hits} == {True, False}
+
+    # Platform filter isolates Instagram / YouTube
+    ig_hits = db.search("motor vehicles", source_filter="Instagram")
+    assert len(ig_hits) == 1
+    assert ig_hits[0].platform if hasattr(ig_hits[0], "platform") else ig_hits[0].category == "Instagram"
+
+    db.update_user_notes(yt_id, "cfa_equity_must_watch", is_link=True)
+    assert len(db.search("cfa_equity_must_watch", source_filter="YouTube")) == 1
+
+    db.delete_link(yt_id)
+    assert db.search("cfa_equity_must_watch", source_filter="YouTube") == []
+
+
+def test_share_server_and_inbox_import(tmp_path: Path, monkeypatch) -> None:
+    db = DocumentDatabase(tmp_path / "share.db")
+    for f in db.get_watch_folders():
+        db.remove_watch_folder(f)
+
+    # Avoid live network in test by monkeypatching extract_link_info inside share_server
+    import doc_finder.share_server as ss
+
+    monkeypatch.setattr(
+        ss,
+        "extract_link_info",
+        lambda url, user_note="": summarize_link_payload(
+            url=url,
+            platform=detect_platform(url),
+            title="",
+            author="",
+            body_text="",
+            shared_note=user_note,
+            fetch_note="mocked",
+        ),
+    )
+
+    token = "test-secret-token"
+    server = ShareServerManager(db, port=18765, auth_token=token)
+    assert server.start()
+    try:
+        payload = json.dumps({
+            "url": "https://www.linkedin.com/posts/finance_ebitda-adjustments-activity-999/",
+            "title": "EBITDA Adjustments Checklist",
+            "selected_text": "Watch out for one-time restructuring costs and working capital normalization.",
+        }).encode("utf-8")
+
+        # Unauthorized request without token must be rejected (403)
+        unauth_req = urllib.request.Request(
+            f"http://127.0.0.1:{server.port}/save",
+            data=payload,
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with pytest.raises(urllib.error.HTTPError) as exc_info:
+            urllib.request.urlopen(unauth_req, timeout=5)
+        assert exc_info.value.code == 403
+
+        # Authorized request with X-RecallDesk-Token succeeds
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{server.port}/save",
+            data=payload,
+            headers={"Content-Type": "application/json", "X-RecallDesk-Token": token},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            body = json.loads(resp.read().decode("utf-8"))
+        assert body["ok"] is True
+    finally:
+        server.stop()
+
+    hits = db.search("working capital normalization", source_filter="LinkedIn")
+    assert len(hits) == 1
+    assert hits[0].filename == "EBITDA Adjustments Checklist"
+
+    # Test inbox_links folder import
+    import doc_finder.indexer as idx_mod
+
+    monkeypatch.setattr(idx_mod, "extract_link_info", lambda line: summarize_link_payload(
+        url="https://youtube.com/shorts/abc999",
+        platform="YouTube",
+        title="Option Greeks Short",
+        author="Quant",
+        body_text="Delta measures option price sensitivity to underlying move.",
+        shared_note="",
+        fetch_note="mocked",
+    ))
+    inbox = tmp_path / "inbox_links"
+    inbox.mkdir()
+    (inbox / "phone_share.txt").write_text("https://youtube.com/shorts/abc999\n", encoding="utf-8")
+    imported, errs = import_link_inbox(db, inbox_dir=inbox)
+    assert imported == 1
+    assert errs == 0
+    assert not (inbox / "phone_share.txt").exists()
+    assert len(list((inbox / "processed").glob("*phone_share.txt"))) == 1
+    assert len(db.search("Delta measures", source_filter="YouTube")) == 1
+
+
+def test_whatsapp_chat_importer_txt_and_zip(tmp_path: Path) -> None:
+    from doc_finder.whatsapp_importer import import_whatsapp_chat, parse_whatsapp_text
+
+    sample_chat = "\n".join([
+        "08/12/26, 9:15 pm - Garv: Watch this CA Final audit revision reel",
+        "https://www.instagram.com/reel/XYZ789/?igsh=abc",
+        "[09/12/26, 10:02:11 AM] Garv: Useful DCF short https://youtube.com/shorts/dcf456?si=111",
+        "09/12/26, 11:00 am - Garv: <Media omitted>",
+    ])
+
+    items = parse_whatsapp_text(sample_chat)
+    assert len(items) == 2
+    assert items[0].url == "https://www.instagram.com/reel/XYZ789"
+    assert "audit revision reel" in items[0].message_context
+    assert items[1].url == "https://youtube.com/shorts/dcf456"
+    assert items[1].sender == "Garv"
+
+    zip_path = tmp_path / "WhatsApp Chat with Myself.zip"
+    with zipfile.ZipFile(zip_path, "w") as zf:
+        zf.writestr("_chat.txt", sample_chat)
+
+    db = DocumentDatabase(tmp_path / "wa.db")
+    for f in db.get_watch_folders():
+        db.remove_watch_folder(f)
+
+    stats = import_whatsapp_chat(db, zip_path, fetch_remote=False)
+    assert stats.links_found == 2
+    assert stats.imported == 2
+    assert stats.errors == 0
+
+    wa_hits = db.search("audit revision", source_filter="WhatsApp")
+    assert len(wa_hits) == 1
+    assert wa_hits[0].category == "Instagram"
+
+    # Editing an Instagram link's summary updates both SQLite and FTS5 search
+    link_id = wa_hits[0].doc_id
+    db.update_item_details(
+        link_id,
+        is_link=True,
+        title="CARO 2020 Clause-by-Clause Reel",
+        author="@ca_revision_club",
+        description="Mnemonic breakdown of CARO 2020 clauses 1 to 21 for CA Final Audit.",
+        keywords="instagram, caro 2020, audit, mnemonic",
+        user_notes="revise before exam",
+    )
+    edited_hits = db.search("CARO 2020 mnemonic", source_filter="Instagram")
+    assert len(edited_hits) == 1
+    assert edited_hits[0].filename == "CARO 2020 Clause-by-Clause Reel"
+    assert edited_hits[0].author == "@ca_revision_club"
+
+    # Editing Description / Transcript content updates both DB preview_text and FTS5 search
+    db.update_item_details(
+        link_id,
+        is_link=True,
+        title="CARO 2020 Clause-by-Clause Reel",
+        author="@ca_revision_club",
+        description="Mnemonic breakdown of CARO 2020 clauses 1 to 21 for CA Final Audit.",
+        keywords="instagram, caro 2020, audit, mnemonic",
+        user_notes="revise before exam",
+        content="Transcript phrase zebra_clause_21_transcript for quick lookup.",
+    )
+    transcript_hits = db.search("zebra_clause_21_transcript", source_filter="Instagram")
+    assert len(transcript_hits) == 1
+    assert "zebra_clause_21_transcript" in transcript_hits[0].preview_text
+
+
+def test_security_ssrf_zip_guard_and_special_query_resilience(tmp_path: Path) -> None:
+    # SSRF guard blocks local, private, metadata, and non-HTTP schemes
+    for bad_url in (
+        "http://127.0.0.1:8765/save",
+        "http://localhost/admin",
+        "http://169.254.169.254/latest/meta-data",
+        "http://192.168.1.10/",
+        "file:///C:/Windows/win.ini",
+    ):
+        with pytest.raises(ValueError):
+            validate_public_http_url(bad_url)
+
+    # Spoofed domain must not match YouTube
+    assert detect_platform("https://evil-youtube.com.attacker.example/watch") == "Web"
+    assert detect_platform("https://m.youtube.com/shorts/abc") == "YouTube"
+
+    # Special symbol searches must never crash FTS5
+    db = DocumentDatabase(tmp_path / "edge.db")
+    assert db.search('C++ (test) [100%] * "unclosed') == []
+    assert db.search("---") == []
+
+    # Oversized zip entry protection
+    bomb_docx = tmp_path / "huge.docx"
+    with zipfile.ZipFile(bomb_docx, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("word/document.xml", "A" * (11 * 1024 * 1024))
+    with pytest.raises(ValueError, match="too large"):
+        extract_document(bomb_docx)
+
+
+def test_ui_description_transcript_save_and_popup(tmp_path: Path) -> None:
+    from doc_finder.ui import RecallDeskApp
+
+    db = DocumentDatabase(tmp_path / "ui_test.db")
+    for f in db.get_watch_folders():
+        db.remove_watch_folder(f)
+    db.upsert_link(
+        url="https://www.instagram.com/reel/test123/",
+        platform="Instagram",
+        title="Audit Revision Reel",
+        author="@ca_mentor",
+        description="Initial reel summary",
+        keywords="instagram, audit",
+        content="Initial caption text",
+        user_notes="",
+    )
+
+    app = RecallDeskApp(db, share_port=0)
+    try:
+        app.update()
+        app._select_source("All Sources")
+        app.update()
+        assert "DESCRIPTION / TRANSCRIPT" in app.preview_toggle_btn.cget("text")
+        assert app.save_desc_btn.cget("state") == "normal"
+
+        # Edit Description/Transcript directly and click Save handler
+        app.preview_text.delete("1.0", "end")
+        app.preview_text.insert("1.0", "Edited transcript quantum_audit_marker for exam recall.")
+        app._save_description_transcript()
+        app.update()
+
+        # Verify confirmation popup appeared and persists edit in FTS5
+        assert app._save_toast is not None and app._save_toast.winfo_exists()
+        app._dismiss_saved_popup()
+        app.update()
+        assert app._save_toast is None
+
+        hits = db.search("quantum_audit_marker")
+        assert len(hits) == 1
+        assert "quantum_audit_marker" in hits[0].preview_text
+    finally:
+        app._on_close()
+
+
+def _run_ui_subprocess(code: str) -> None:
+    import subprocess
+    import sys
+
+    proc = subprocess.run(
+        [sys.executable, "-c", code],
+        cwd=r"D:\Dev\apps\doc-finder",
+        capture_output=True,
+        text=True,
+        timeout=25,
+    )
+    assert proc.returncode == 0, f"UI subprocess failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+
+
+def test_typography_scale_and_scan_scope_controls(tmp_path: Path) -> None:
+    import time
+    from doc_finder.indexer import _is_under_any_watch_folder, _iter_candidate_files
+    from doc_finder.paths import get_available_drives
+    from doc_finder.ui import FS_BODY, FS_CAPTION, FS_SUBHEAD, FS_TITLE, FS_UI
+
+    # Typography scale adheres to baseline sizes (minimum 12px microcopy, 14px UI, 16px body)
+    assert (FS_CAPTION, FS_UI, FS_BODY, FS_SUBHEAD, FS_TITLE) == (12, 14, 16, 18, 20)
+
+    # Drive detection and OS system-folder skip protection
+    drives = get_available_drives()
+    assert len(drives) >= 1
+
+    fake_drive = tmp_path / "DriveC"
+    (fake_drive / "Windows" / "System32").mkdir(parents=True)
+    (fake_drive / "Windows" / "System32" / "sysnote.txt").write_text("ignore os file", encoding="utf-8")
+    (fake_drive / "MyDocs").mkdir(parents=True)
+    user_doc = fake_drive / "MyDocs" / "notes.txt"
+    user_doc.write_text("Important CA audit revision notes", encoding="utf-8")
+    old = time.time() - 10
+    os.utime(user_doc, (old, old))
+    os.utime(fake_drive / "Windows" / "System32" / "sysnote.txt", (old, old))
+
+    candidates = _iter_candidate_files([str(fake_drive)])
+    assert [p.name for p in candidates] == ["notes.txt"]
+    assert not _is_under_any_watch_folder(str(tmp_path / "DriveC2" / "a.txt"), [str(fake_drive)])
+
+    db_path = tmp_path / "scope_test.db"
+    db = DocumentDatabase(db_path)
+    custom_dir = tmp_path / "CustomFolder"
+    custom_dir.mkdir()
+    db.set_watch_folders([str(custom_dir)])
+    assert db.get_watch_folders() == [str(custom_dir.resolve())]
+
+    _run_ui_subprocess(
+        "from pathlib import Path\n"
+        "from doc_finder.database import DocumentDatabase\n"
+        "from doc_finder.ui import RecallDeskApp, WatchFoldersDialog\n"
+        f"db = DocumentDatabase(Path({str(db_path)!r}))\n"
+        "app = RecallDeskApp(db, share_port=0)\n"
+        "try:\n"
+        "    app.update()\n"
+        "    changed = []\n"
+        "    dlg = WatchFoldersDialog(app, db, lambda: changed.append(True))\n"
+        "    dlg.update()\n"
+        "    dlg.select_whole_computer()\n"
+        f"    assert len(dlg._selected_paths) == {len(drives)}\n"
+        "    dlg.select_recommended_folders()\n"
+        f"    dlg._selected_paths = [{str(custom_dir)!r}]\n"
+        "    dlg._apply_and_scan()\n"
+        "    app.update()\n"
+        "    assert changed == [True]\n"
+        f"    assert db.get_watch_folders() == [{str(custom_dir.resolve())!r}]\n"
+        "    assert db.get_setting('scan_scope_mode') in {'custom', 'whole_computer'}\n"
+        "    app._dismiss_saved_popup()\n"
+        "finally:\n"
+        "    app._on_close()\n"
+    )
+
+
+def test_redesign_three_column_panels_and_autosave(tmp_path: Path) -> None:
+    from doc_finder.ui import FS_TABLE_HEAD, FS_TABLE_ROW, FS_TRANSCRIPT, _display_title, _is_redundant_transcript
+
+    assert FS_TABLE_ROW == 13 and FS_TABLE_HEAD == 11 and FS_TRANSCRIPT == 14
+
+    db_path = tmp_path / "redesign.db"
+    db = DocumentDatabase(db_path)
+    for f in db.get_watch_folders():
+        db.remove_watch_folder(f)
+
+    db.upsert_link(
+        url="https://www.instagram.com/reel/Dgr-GHHohl/",
+        platform="Instagram",
+        title="Instagram",
+        author="@consultant",
+        description="Bare stub Instagram link",
+        keywords="writing",
+        content="Instagram",
+        user_notes="",
+    )
+    db.upsert_link(
+        url="https://www.youtube.com/watch?v=abc123",
+        platform="YouTube",
+        title="Easy pasta sauce",
+        author="@chef",
+        description="Garlic tomato pasta video",
+        keywords="cooking",
+        content="Full video transcript about pasta sauce",
+        user_notes="Try this weekend",
+    )
+
+    # "Needs a note" filter returns only items without a personal note
+    needs_note = db.search("", source_filter="Needs a note")
+    assert len(needs_note) == 1
+    assert needs_note[0].category == "Instagram"
+    assert _display_title(needs_note[0]) == "Instagram reel · Dgr-GHHohl"
+    assert _is_redundant_transcript(needs_note[0]) is True
+
+    ig_iid = f"L_{needs_note[0].doc_id}"
+    _run_ui_subprocess(
+        "from pathlib import Path\n"
+        "from doc_finder.database import DocumentDatabase\n"
+        "from doc_finder.ui import RecallDeskApp, SettingsDialog\n"
+        f"db = DocumentDatabase(Path({str(db_path)!r}))\n"
+        "app = RecallDeskApp(db, share_port=0)\n"
+        "try:\n"
+        "    app.update()\n"
+        "    assert app._source_filter == 'Dashboard'\n"
+        "    assert app._sidebar_collapsed is True\n"
+        "    app._switch_theme('Light')\n"
+        "    app.update()\n"
+        "    assert db.get_setting('ui_theme') == 'Light'\n"
+        "    assert app.theme_var.get() == 'Light'\n"
+        "    assert app.dash_canvas.canvas.cget('bg').upper() == '#FFFFFF'\n"
+        "    settings = SettingsDialog(app)\n"
+        "    settings.update()\n"
+        "    settings.destroy()\n"
+        "    app._select_source('All Sources')\n"
+        "    app.update()\n"
+        "    assert app.tree._header_canvas.cget('bg').upper() == '#F3F5F9'\n"
+        "    app._switch_theme('Dark')\n"
+        "    app.update()\n"
+        "    assert app.theme_var.get() == 'Dark'\n"
+        "    assert app.tree._header_canvas.cget('bg').upper() == '#111827'\n"
+        "    initial_state = app._sidebar_collapsed\n"
+        "    app.toggle_sidebar()\n"
+        "    assert app._sidebar_collapsed != initial_state\n"
+        "    assert db.get_setting('sidebar_manual_state') in {'collapsed', 'expanded'}\n"
+        f"    app.tree.selection_set({ig_iid!r})\n"
+        "    app._on_tree_select()\n"
+        "    app.update()\n"
+        "    assert not app.desc_section.winfo_manager()\n"
+        "    app.note_box.delete('1.0', 'end')\n"
+        "    app.note_box.insert('1.0', 'Barbara Minto Pyramid Principle')\n"
+        "    app._flush_note_autosave()\n"
+        "    assert db.search('', source_filter='Needs a note') == []\n"
+        "    app._toggle_add_topic_input()\n"
+        "    app.add_topic_entry.insert(0, 'consulting')\n"
+        "    app._commit_new_topic()\n"
+        "    hits = db.search('consulting', source_filter='Instagram')\n"
+        "    assert len(hits) == 1 and 'consulting' in hits[0].keywords.lower()\n"
+        "finally:\n"
+        "    app._on_close()\n"
+    )
+
+
+def test_live_reload_helpers_and_state_preservation(tmp_path: Path) -> None:
+    import subprocess
+    import sys
+    from doc_finder.live_reload import check_syntax, snapshot_mtimes
+
+    # Verify syntax checker catches errors safely without crashing live preview
+    bad_file = tmp_path / "broken_ui.py"
+    bad_file.write_text("def oops(:\n    pass\n", encoding="utf-8")
+    ok, err = check_syntax([bad_file])
+    assert ok is False and "SyntaxError" in err
+
+    pkg_dir = Path(r"D:\Dev\apps\doc-finder\src\doc_finder")
+    mtimes = snapshot_mtimes(pkg_dir)
+    assert any(p.name == "ui.py" for p in mtimes)
+    ok_all, err_all = check_syntax(list(mtimes.keys()))
+    assert ok_all is True and err_all == ""
+
+    # Verify RECALLDESK_LIVE_DEV persists search/filter/selection & responds to reload signal in real subprocess
+    sig = tmp_path / "reload.signal"
+    state_file = tmp_path / "ui_state.json"
+    db_path = tmp_path / "live_dev.db"
+
+    db = DocumentDatabase(db_path)
+    for f in db.get_watch_folders():
+        db.remove_watch_folder(f)
+    db.upsert_link(
+        url="https://www.instagram.com/reel/live123/",
+        platform="Instagram",
+        title="Live Reload Test Reel",
+        author="@dev",
+        description="Hot reload state persistence test",
+        keywords="dev",
+        content="Full test caption",
+    )
+
+    script = (
+        "from pathlib import Path\n"
+        "from doc_finder.database import DocumentDatabase\n"
+        "from doc_finder.ui import RecallDeskApp\n"
+        f"db = DocumentDatabase(Path({str(db_path)!r}))\n"
+        "app = RecallDeskApp(db)\n"
+        "app.update()\n"
+        "app.search_var.set('Reload')\n"
+        "app._select_source('Instagram')\n"
+        f"Path({str(sig)!r}).write_text('reload', encoding='utf-8')\n"
+        "app._poll_live_dev_signal()\n"
+    )
+    env = os.environ.copy()
+    env["RECALLDESK_LIVE_DEV"] = "1"
+    env["RECALLDESK_DEV_SIGNAL"] = str(sig)
+    env["RECALLDESK_DEV_STATE"] = str(state_file)
+    proc = subprocess.run(
+        [sys.executable, "-c", script],
+        cwd=r"D:\Dev\apps\doc-finder",
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=20,
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert not sig.exists()
+    assert state_file.exists()
+    saved = json.loads(state_file.read_text(encoding="utf-8"))
+    assert saved["source_filter"] == "Instagram"
+    assert saved["search_query"] == "Reload"
+    assert saved["selected_iid"].startswith("L_")
+
+
+def test_design_studio_live_customization_and_persistence(tmp_path: Path) -> None:
+    from doc_finder.design_config import DesignConfig, apply_preset, load_design_config, reset_design_config
+
+    db_path = tmp_path / "design.db"
+    db = DocumentDatabase(db_path)
+    for f in db.get_watch_folders():
+        db.remove_watch_folder(f)
+    db.upsert_link(
+        url="https://www.youtube.com/watch?v=designtest",
+        platform="YouTube",
+        title="Custom UI Video",
+        author="@studio",
+        description="Studio design test",
+        keywords="design, ui",
+        content="Detailed transcript body for layout check",
+    )
+
+    preset_cfg = apply_preset(DesignConfig(), "Emerald Minimal")
+    assert preset_cfg.primary_color == "#059669"
+
+    _run_ui_subprocess(
+        "from pathlib import Path\n"
+        "from doc_finder.database import DocumentDatabase\n"
+        "from doc_finder.ui import DesignStudioDialog, RecallDeskApp\n"
+        f"db = DocumentDatabase(Path({str(db_path)!r}))\n"
+        "app = RecallDeskApp(db, share_port=0)\n"
+        "try:\n"
+        "    app.update()\n"
+        "    app.search_var.set('Custom')\n"
+        "    app._open_design_studio()\n"
+        "    studio = app._design_studio\n"
+        "    assert studio is not None and studio.winfo_exists()\n"
+        "    studio._on_preset_selected('Emerald Minimal')\n"
+        "    studio._on_slider_moved('table_row_size', 17, True)\n"
+        "    studio._on_slider_moved('sidebar_width', 256, False)\n"
+        "    studio._flush_live_rebuild()\n"
+        "    studio.thumb_var.set(False)\n"
+        "    studio._on_toggle_layout_opt()\n"
+        "    app.update()\n"
+        "    assert app.search_var.get() == 'Custom'\n"
+        "    assert app.design.table_row_size == 17\n"
+        "    assert app.SIDEBAR_EXPANDED == 256\n"
+        "    assert not app.thumb_card.winfo_manager()\n"
+        "    studio._save_and_close()\n"
+        "    app.update()\n"
+        "    app._dismiss_saved_popup()\n"
+        "finally:\n"
+        "    app._on_close()\n"
+    )
+
+    reloaded = load_design_config(db)
+    assert reloaded.primary_color == "#059669"
+    assert reloaded.table_row_size == 17
+    assert reloaded.sidebar_width == 256
+    assert reloaded.show_thumbnail is False
+
+    reset_cfg = reset_design_config(db)
+    assert reset_cfg.primary_color == "#2563EB"
+
+
+def test_ui_upgrade_alignment_resizing_and_responsive_rail(tmp_path: Path) -> None:
+    from doc_finder.design_config import DesignConfig
+
+    cfg = DesignConfig()
+    assert cfg.sidebar_width == 220
+    assert cfg.inspector_width == 300
+    assert cfg.table_row_size == 13
+    assert cfg.table_head_size == 11
+    assert cfg.table_row_height == 44
+    assert cfg.transcript_size == 14
+    assert cfg.dark_bg == "#0B1120"
+    assert cfg.dark_panel == "#111827"
+    assert cfg.dark_surface == "#1E293B"
+    assert cfg.primary_color == "#2563EB"
+
+    db_path = tmp_path / "ui_upgrade.db"
+    db = DocumentDatabase(db_path)
+    for f in db.get_watch_folders():
+        db.remove_watch_folder(f)
+    db.upsert_link(
+        url="https://www.youtube.com/watch?v=upgrade123",
+        platform="YouTube",
+        title="Discounted Cash Flow Modeling & Terminal Value Masterclass",
+        author="@finance_lab",
+        description="Valuation walkthrough",
+        keywords="valuation, corporate finance, dcf, modeling, terminal value",
+        content="Detailed transcript body for layout verification.",
+        user_notes="Review WACC assumptions",
+    )
+
+    _run_ui_subprocess(
+        "import time\n"
+        "from pathlib import Path\n"
+        "from types import SimpleNamespace\n"
+        "from doc_finder.database import DocumentDatabase\n"
+        "from doc_finder.ui import RecallDeskApp\n"
+        f"db = DocumentDatabase(Path({str(db_path)!r}))\n"
+        "app = RecallDeskApp(db, share_port=0)\n"
+        "try:\n"
+        "    app.geometry('1360x780')\n"
+        "    app.update()\n"
+        "    assert app._source_filter == 'Dashboard'\n"
+        "    assert app._sidebar_collapsed is True\n"
+        "    assert not hasattr(app, 'customize_btn')\n"
+        "    assert app.SIDEBAR_EXPANDED == 220 and app.SIDEBAR_COLLAPSED == 64\n"
+        "    # Expand sidebar explicitly and switch to All Sources to verify alignment & inspector\n"
+        "    app.toggle_sidebar()\n"
+        "    assert app._sidebar_collapsed is False\n"
+        "    app._select_source('All Sources')\n"
+        "    app.update()\n"
+        "    assert app.ext_var.get() == 'Type: All'\n"
+        "    assert app.cat_var.get() == 'Category: All'\n"
+        "    assert app.sort_var.get() == 'Sort: Date'\n"
+        "    # Verify all sidebar text labels align on exact same X axis\n"
+        "    label_xs = [row.text_lbl.winfo_x() for row in app._nav_buttons.values()]\n"
+        "    label_xs.append(app.import_wa_btn.text_lbl.winfo_x())\n"
+        "    label_xs.append(app.settings_btn.text_lbl.winfo_x())\n"
+        "    assert len(set(label_xs)) == 1, f'Misaligned sidebar labels: {label_xs}'\n"
+        "    # Verify right inspector default width ~300 and flex-wrap topic chips non-overlapping\n"
+        "    assert 290 <= app._last_inspector_w <= 310\n"
+        "    app._flush_topic_reflow()\n"
+        "    app.update()\n"
+        "    placed = [w for w in app.kw_chips_frame.winfo_children() if w.winfo_ismapped()]\n"
+        "    assert len(placed) >= 4\n"
+        "    # Verify column resize via mouse drag\n"
+        "    edges = app.tree._column_edges()\n"
+        "    before_w0 = app.tree._col_widths_px[0]\n"
+        "    app.tree._on_header_press(SimpleNamespace(x=edges[1]))\n"
+        "    app.tree._on_header_drag(SimpleNamespace(x=edges[1] + 24))\n"
+        "    app.tree._on_header_release(SimpleNamespace(x=edges[1] + 24))\n"
+        "    assert app.tree._col_widths_px[0] > before_w0\n"
+        "    # Verify responsive auto-collapse below 1024px and re-expand above 1024px\n"
+        "    app.geometry('920x700')\n"
+        "    for _ in range(28):\n"
+        "        app.update()\n"
+        "        time.sleep(0.01)\n"
+        "    scale = float(app._get_window_scaling()) or 1.0\n"
+        "    assert app._sidebar_collapsed is True\n"
+        "    assert 60 <= round(app.sidebar.winfo_width() / scale) <= 68\n"
+        "    app.geometry('1280x780')\n"
+        "    for _ in range(28):\n"
+        "        app.update()\n"
+        "        time.sleep(0.01)\n"
+        "    assert app._sidebar_collapsed is False\n"
+        "    assert 216 <= round(app.sidebar.winfo_width() / scale) <= 228\n"
+        "finally:\n"
+        "    app._on_close()\n"
+    )
+
+
+def test_universal_markdown_export_single_batch_and_ui(tmp_path: Path) -> None:
+    from doc_finder.markdown_export import (
+        export_item_to_markdown,
+        export_items_to_folder,
+        format_item_markdown,
+        suggest_markdown_filename,
+    )
+
+    db_path = tmp_path / "md_export.db"
+    db = DocumentDatabase(db_path)
+    for f in db.get_watch_folders():
+        db.remove_watch_folder(f)
+
+    # Create a local document + two links (including filename collisions & special YAML chars)
+    pdf_path = tmp_path / "audit_sa600_notes.pdf"
+    _create_sample_pdf(pdf_path, "SA 600 covers group audit responsibilities.")
+    _backdate(pdf_path)
+    db.add_watch_folder(str(tmp_path))
+    sync_database(db, inbox_dir=tmp_path / "inbox_links")
+
+    db.upsert_link(
+        url="https://www.instagram.com/reel/GstExport1/",
+        platform="Instagram",
+        title='Section 17(5): "Blocked" Credit?',
+        author="@taxguru",
+        description="Summary of blocked ITC under GST.",
+        keywords="GST, CA Final, Section 17(5)",
+        content="Full transcript about motor vehicles ITC.",
+        user_notes="Important for May exam",
+    )
+    db.upsert_link(
+        url="https://www.youtube.com/watch?v=gst_dup",
+        platform="YouTube",
+        title='Section 17(5): "Blocked" Credit?',
+        author="@fin_mentor",
+        description="Duplicate title test for collision handling.",
+        keywords="GST, YouTube",
+        content="Detailed YouTube walkthrough.",
+        user_notes="Watch 2x speed",
+    )
+
+    items = db.search("", limit=50)
+    assert len(items) == 3
+
+    ig_item = next(r for r in items if r.category == "Instagram")
+    fname = suggest_markdown_filename(ig_item)
+    assert fname.endswith(".md")
+    assert ":" not in fname and '"' not in fname and "?" not in fname
+
+    md_text = format_item_markdown(ig_item)
+    assert md_text.startswith("---\n")
+    assert 'title: "Section 17(5): \\"Blocked\\" Credit?"' in md_text
+    assert 'source: "https://www.instagram.com/reel/GstExport1/"' in md_text
+    assert "## Your Note\n\nImportant for May exam" in md_text
+    assert "## Description / Transcript\n\nFull transcript about motor vehicles ITC." in md_text
+
+    single_out = export_item_to_markdown(ig_item, tmp_path / "vault" / "custom_note")
+    assert single_out.suffix == ".md" and single_out.exists()
+
+    batch_dir = tmp_path / "vault_batch"
+    written = export_items_to_folder(items, batch_dir)
+    assert len(written) == 3
+    assert len({p.name.lower() for p in written}) == 3
+    assert all(p.exists() and p.suffix == ".md" for p in written)
+
+    ui_single = tmp_path / "ui_single.md"
+    ui_batch = tmp_path / "ui_batch"
+    _run_ui_subprocess(
+        "from pathlib import Path\n"
+        "from doc_finder.database import DocumentDatabase\n"
+        "from doc_finder.ui import RecallDeskApp\n"
+        f"db = DocumentDatabase(Path({str(db_path)!r}))\n"
+        "app = RecallDeskApp(db, share_port=0)\n"
+        "try:\n"
+        "    app.update()\n"
+        "    app._select_source('All Sources')\n"
+        "    app.update()\n"
+        "    copied = app._copy_selected_markdown()\n"
+        "    assert 'exported_from: \"RecallDesk\"' in copied\n"
+        "    assert app.clipboard_get() == copied\n"
+        f"    out_file = app._export_selected_markdown(Path({str(ui_single)!r}))\n"
+        "    assert out_file is not None and out_file.exists()\n"
+        "    app._dismiss_saved_popup()\n"
+        f"    batch_files = app._export_visible_markdown_folder(Path({str(ui_batch)!r}))\n"
+        "    assert len(batch_files) == 3\n"
+        "    app._dismiss_saved_popup()\n"
+        "finally:\n"
+        "    app._on_close()\n"
+    )
+    assert ui_single.exists()
+    assert len(list(ui_batch.glob("*.md"))) == 3
+
+
+def test_mobile_direct_share_endpoints_notes_qr_and_dialog(tmp_path: Path, monkeypatch) -> None:
+    import urllib.parse
+    import doc_finder.share_server as ss
+
+    monkeypatch.setattr(
+        ss,
+        "extract_link_info",
+        lambda url, user_note="": summarize_link_payload(
+            url=url,
+            platform=detect_platform(url),
+            title="Instagram Reel Direct Share",
+            author="@finshots",
+            body_text="Direct mobile share without WhatsApp",
+            shared_note=user_note,
+            fetch_note="mocked",
+        ),
+    )
+
+    db_path = tmp_path / "mobile_share.db"
+    db = DocumentDatabase(db_path)
+    for f in db.get_watch_folders():
+        db.remove_watch_folder(f)
+
+    notes_dir = tmp_path / "mobile_notes"
+    token = "mobile-tok-42"
+    saved_events: list[str] = []
+    server = ss.ShareServerManager(
+        db,
+        port=18865,
+        auth_token=token,
+        notes_dir=notes_dir,
+        on_saved=saved_events.append,
+    )
+    assert server.start()
+    try:
+        # 1. Ping works
+        with urllib.request.urlopen(f"http://127.0.0.1:{server.port}/ping", timeout=5) as resp:
+            ping = json.loads(resp.read().decode("utf-8"))
+        assert ping["ok"] is True and ping["app"] == "RecallDesk"
+
+        # 2. Manifest & mobile-setup require valid token
+        with pytest.raises(urllib.error.HTTPError) as exc_info:
+            urllib.request.urlopen(f"http://127.0.0.1:{server.port}/manifest.webmanifest", timeout=5)
+        assert exc_info.value.code == 403
+
+        tok_q = urllib.parse.urlencode({"token": token})
+        with urllib.request.urlopen(f"http://127.0.0.1:{server.port}/manifest.webmanifest?{tok_q}", timeout=5) as resp:
+            manifest = json.loads(resp.read().decode("utf-8"))
+        assert manifest["share_target"]["action"].startswith("/share-target")
+
+        with urllib.request.urlopen(f"http://127.0.0.1:{server.port}/mobile-setup?{tok_q}", timeout=5) as resp:
+            setup_html = resp.read().decode("utf-8")
+        assert "X-RecallDesk-Token" in setup_html and "Shortcuts" in setup_html
+
+        # 3. Direct plain-text mobile share saves an indexed .md note (no URL needed)
+        note_payload = json.dumps({
+            "text": "Section 115BAC new tax regime slabs quick reminder",
+            "title": "Tax Slabs Mobile Quote",
+            "note": "direct_mobile_tag",
+        }).encode("utf-8")
+        note_req = urllib.request.Request(
+            f"http://127.0.0.1:{server.port}/save",
+            data=note_payload,
+            headers={"Content-Type": "application/json", "X-RecallDesk-Token": token},
+            method="POST",
+        )
+        with urllib.request.urlopen(note_req, timeout=5) as resp:
+            note_res = json.loads(resp.read().decode("utf-8"))
+        assert note_res["ok"] is True and note_res["kind"] == "note"
+        assert len(list(notes_dir.glob("*.md"))) == 1
+        assert len(db.search("direct_mobile_tag")) == 1
+
+        # 4. GET autosave=1 saves shared URL from phone share sheet directly
+        auto_q = urllib.parse.urlencode({
+            "token": token,
+            "text": "Check this https://www.instagram.com/reel/MobileDirect99/",
+            "note": "mobile_autosave",
+            "autosave": "1",
+        })
+        with urllib.request.urlopen(f"http://127.0.0.1:{server.port}/?{auto_q}", timeout=5) as resp:
+            page_html = resp.read().decode("utf-8")
+        assert "Saved" in page_html
+        assert len(db.search("mobile_autosave", source_filter="Instagram")) == 1
+
+        # 5. Recent saves endpoint returns both saved items
+        with urllib.request.urlopen(f"http://127.0.0.1:{server.port}/recent?{tok_q}", timeout=5) as resp:
+            recent = json.loads(resp.read().decode("utf-8"))
+        assert recent["ok"] is True and len(recent["items"]) == 2
+        assert len(saved_events) == 2
+
+        # 6. QR PIL image generates cleanly
+        qr_img = ss.make_qr_pil_image(f"http://192.168.1.50:{server.port}/?{tok_q}")
+        assert qr_img.size[0] >= 100 and qr_img.size[0] == qr_img.size[1]
+    finally:
+        server.stop()
+
+    # 7. UI: Phone button in toolbar opens ShareSetupDialog with QR code and LAN toggle
+    _run_ui_subprocess(
+        "from pathlib import Path\n"
+        "from doc_finder.database import DocumentDatabase\n"
+        "from doc_finder.ui import RecallDeskApp, ShareSetupDialog\n"
+        f"db = DocumentDatabase(Path({str(db_path)!r}))\n"
+        "app = RecallDeskApp(db, share_port=0)\n"
+        "try:\n"
+        "    app.update()\n"
+        "    assert app.mobile_share_btn.winfo_width() > 20\n"
+        "    dlg = ShareSetupDialog(app, db, app.share_port, app._share_token)\n"
+        "    dlg.update()\n"
+        "    assert dlg.qr_label.winfo_width() > 50\n"
+        "    assert dlg.lan_status_pill.winfo_exists()\n"
+        "    dlg.destroy()\n"
+        "finally:\n"
+        "    app._on_close()\n"
+    )
+
+
+def test_hybrid_tailscale_pwa_offline_and_cloud_inbox(tmp_path: Path, monkeypatch) -> None:
+    import json
+    import urllib.parse
+    import urllib.request
+    import doc_finder.share_server as ss
+    from doc_finder.indexer import import_cloud_inbox, resolve_cloud_inbox_dir
+
+    monkeypatch.setattr(
+        ss,
+        "extract_link_info",
+        lambda url, user_note="": summarize_link_payload(
+            url=url,
+            platform=detect_platform(url),
+            title="Cloud Inbox LinkedIn Guide",
+            author="@tax_pro",
+            body_text="Offline Google Drive Inbox sync verification",
+            shared_note=user_note,
+            fetch_note="mocked",
+        ),
+    )
+
+    # 1. Tailscale status detection (missing vs active Serve)
+    monkeypatch.setattr(ss, "_find_tailscale_exe", lambda: "")
+    ts_missing = ss.get_tailscale_status(8765, "tok123")
+    assert ts_missing.installed is False and ts_missing.https_url == ""
+
+    monkeypatch.setattr(ss, "_find_tailscale_exe", lambda: "tailscale.exe")
+
+    def fake_run(cmd, *, timeout=3.0):
+        if "serve" in cmd:
+            return 0, json.dumps({"Web": {"laptop.tail123.ts.net:443": {"Handlers": {"/": {"Proxy": "http://127.0.0.1:8765"}}}}}), ""
+        return 0, json.dumps({"BackendState": "Running", "Self": {"DNSName": "laptop.tail123.ts.net."}}), ""
+
+    monkeypatch.setattr(ss, "_run_quiet_cmd", fake_run)
+    ts_ok = ss.get_tailscale_status(8765, "tok123")
+    assert ts_ok.installed is True
+    assert ts_ok.running is True
+    assert ts_ok.serve_active is True
+    assert ts_ok.https_url == "https://laptop.tail123.ts.net/?token=tok123"
+
+    # 2. Offline PWA shell, Service Worker & X-Forwarded-Proto HTTPS setup page
+    db_path = tmp_path / "hybrid.db"
+    db = DocumentDatabase(db_path)
+    for f in db.get_watch_folders():
+        db.remove_watch_folder(f)
+
+    server = ss.ShareServerManager(db, port=18869, auth_token="hybtok", notes_dir=tmp_path / "notes")
+    assert server.start()
+    try:
+        tok_q = urllib.parse.urlencode({"token": "hybtok"})
+        with urllib.request.urlopen(f"http://127.0.0.1:{server.port}/?{tok_q}", timeout=5) as resp:
+            html_body = resp.read().decode("utf-8")
+        assert "recalldesk_offline_queue_v1" in html_body
+        assert "Save to Google Drive Inbox" in html_body
+
+        with urllib.request.urlopen(f"http://127.0.0.1:{server.port}/sw.js?{tok_q}", timeout=5) as resp:
+            sw_body = resp.read().decode("utf-8")
+        assert "PRECACHE" in sw_body and "caches.match" in sw_body
+
+        setup_req = urllib.request.Request(
+            f"http://127.0.0.1:{server.port}/mobile-setup?{tok_q}",
+            headers={"X-Forwarded-Proto": "https", "X-Forwarded-Host": "laptop.tail123.ts.net"},
+        )
+        with urllib.request.urlopen(setup_req, timeout=5) as resp:
+            setup_html = resp.read().decode("utf-8")
+        assert "https://laptop.tail123.ts.net/save" in setup_html
+    finally:
+        server.stop()
+
+    # 3. Cloud Inbox (.json links + .json notes + plain .txt notes) & archiving
+    cloud_dir = tmp_path / "GoogleDrive" / "RecallDesk Inbox"
+    cloud_dir.mkdir(parents=True)
+    db.set_setting("cloud_inbox_dir", str(cloud_dir))
+    db.set_setting("cloud_inbox_enabled", "1")
+    assert resolve_cloud_inbox_dir(db) == cloud_dir
+
+    (cloud_dir / "share1.json").write_text(
+        json.dumps([
+            {"url": "https://www.linkedin.com/posts/tax-post-1/", "note": "drive_json_link"},
+            {"text": "Audit documentation checklist SA 230 quick note", "title": "SA 230 Reminder", "note": "drive_json_note"},
+        ]),
+        encoding="utf-8",
+    )
+    (cloud_dir / "quick_note.txt").write_text("Section 43B(h) MSME payment rule 45 days", encoding="utf-8")
+
+    imported, errs = import_cloud_inbox(db)
+    assert errs == 0 and imported == 3
+    assert len(db.search("drive_json_link", source_filter="LinkedIn")) == 1
+    assert len(db.search("drive_json_note")) == 1
+    assert len(db.search("43B")) == 1
+    assert len(list((cloud_dir / "processed").glob("*"))) == 2
+
+    # 4. UI: ShareSetupDialog exposes QR mode toggle, Tailscale status, and Cloud Inbox controls
+    _run_ui_subprocess(
+        "from pathlib import Path\n"
+        "from doc_finder.database import DocumentDatabase\n"
+        "from doc_finder.ui import RecallDeskApp, ShareSetupDialog\n"
+        f"db = DocumentDatabase(Path({str(db_path)!r}))\n"
+        "app = RecallDeskApp(db, share_port=0)\n"
+        "try:\n"
+        "    app.update()\n"
+        "    dlg = ShareSetupDialog(app, db, app.share_port, app._share_token)\n"
+        "    dlg.update()\n"
+        "    assert dlg.qr_mode_seg.winfo_exists()\n"
+        "    assert dlg.ts_status_lbl.winfo_exists()\n"
+        "    assert dlg.cloud_path_lbl.winfo_exists()\n"
+        "    dlg.destroy()\n"
+        "finally:\n"
+        "    app._on_close()\n"
+    )
+
+
+def test_category_subcategory_dashboard_and_drilldown(tmp_path: Path) -> None:
+    downloads = tmp_path / "Downloads"
+    downloads.mkdir()
+    pdf_dcf = downloads / "Cash_Flow_Complete_Guide.pdf"
+    _create_sample_pdf(pdf_dcf, "Discounted cash flow valuation WACC terminal value guide.")
+    _backdate(pdf_dcf)
+    pdf_gst = downloads / "gst_blocked_credit_17_5.pdf"
+    _create_sample_pdf(pdf_gst, "Section 17(5) CGST blocked input tax credit on motor vehicles.")
+    _backdate(pdf_gst)
+
+    db_path = tmp_path / "dashboard.db"
+    db = DocumentDatabase(db_path)
+    for f in db.get_watch_folders():
+        db.remove_watch_folder(f)
+    db.add_watch_folder(str(downloads))
+    sync_database(db, inbox_dir=tmp_path / "inbox")
+
+    # Add diverse links across YouTube, Instagram, LinkedIn, and Web
+    yt_id = db.upsert_link(
+        url="https://www.youtube.com/watch?v=cafinal1",
+        platform="YouTube",
+        title="Amendments Master Sum CA Final Nov 26 #icai #cafinal",
+        author="@ca_mentor",
+        description="Revision amendments for CA Final exam.",
+        keywords="ca final, icai, amendments",
+        content="Amendments walkthrough",
+        user_notes="Watch before exam",
+    )
+    db.upsert_link(
+        url="https://www.instagram.com/reel/StubReel99/",
+        platform="Instagram",
+        title="Instagram",
+        author="",
+        description="Instagram link saved — click Edit to add summary or topics.",
+        keywords="instagram",
+        content="",
+        user_notes="",
+    )
+    db.upsert_link(
+        url="https://example.com/avocado-toast-recipe",
+        platform="Web",
+        title="Avocado Toast Recipe",
+        author="",
+        description="Easy breakfast toast recipe with ingredients.",
+        keywords="recipe, avocado, toast",
+        content="Mash avocado onto toast.",
+        user_notes="",
+    )
+
+    # Verify automatic semantic Category & Subcategory assignment
+    gst_hits = db.search("", category="CA Final", subcategory="GST & Indirect Tax")
+    assert len(gst_hits) == 1 and gst_hits[0].filename == "gst_blocked_credit_17_5.pdf"
+
+    dcf_hits = db.search("", category="CFA & Investing", subcategory="Equity & Valuation")
+    assert len(dcf_hits) == 1 and dcf_hits[0].filename == "Cash_Flow_Complete_Guide.pdf"
+
+    dash = db.get_category_dashboard()
+    assert dash["summary"]["total"] == 5
+    assert dash["summary"]["docs"] == 2
+    assert dash["summary"]["links"] == 3
+    cat_map = {c["category"]: c for c in dash["categories"]}
+    assert "CA Final" in cat_map
+    assert "CFA & Investing" in cat_map
+    assert "Lifestyle & Personal" in cat_map
+    assert "Saved Media" in cat_map
+    saved_subs = {s["subcategory"] for s in cat_map["Saved Media"]["subcategories"]}
+    assert "Instagram Reels (Untagged)" in saved_subs
+
+    # Manual override persists across recategorize_all()
+    db.update_item_details(
+        yt_id,
+        is_link=True,
+        title="Amendments Master Sum CA Final Nov 26",
+        author="@ca_mentor",
+        description="Revision amendments for CA Final exam.",
+        keywords="ca final, icai, amendments",
+        user_notes="Watch before exam",
+        topic_category="Work & Client Ops",
+        subcategory="Excel & Productivity",
+    )
+    db.recategorize_all()
+    overridden = db.search("Amendments", category="Work & Client Ops", subcategory="Excel & Productivity")
+    assert len(overridden) == 1
+
+    # UI: Executive Canvas Dashboard renders bento KPIs, donut/format analytics & category cards without subcategory clutter
+    _run_ui_subprocess(
+        "from pathlib import Path\n"
+        "from doc_finder.database import DocumentDatabase\n"
+        "from doc_finder.ui import EditSummaryDialog, RecallDeskApp\n"
+        f"db = DocumentDatabase(Path({str(db_path)!r}))\n"
+        "app = RecallDeskApp(db, share_port=0)\n"
+        "try:\n"
+        "    app.update()\n"
+        "    assert 'Dashboard' in app._nav_buttons\n"
+        "    assert not hasattr(app, 'subcat_menu')\n"
+        "    app._select_source('Dashboard')\n"
+        "    app.update()\n"
+        "    assert app.dashboard_frame.winfo_ismapped()\n"
+        "    assert not app.grid_container.winfo_ismapped()\n"
+        "    assert not app.inspector_shell.winfo_ismapped()\n"
+        "    assert app.dash_canvas.winfo_exists()\n"
+        "    app.dash_canvas.redraw()\n"
+        "    assert app.dash_canvas.content_font_size == 13\n"
+        "    d_scale = float(app.dash_canvas._get_widget_scaling()) or 1.0\n"
+        "    assert app.dash_canvas._body_font_px == -max(8, int(round(13 * d_scale)))\n"
+        "    cat_regions = [r for r in app.dash_canvas._hit_regions if r[4] == 'cat']\n"
+        "    assert len(cat_regions) >= 4\n"
+        "    # Toggling All Sources <-> Dashboard stays cached without DB churn\n"
+        "    app._select_source('All Sources')\n"
+        "    app.update()\n"
+        "    assert app.inspector_shell.winfo_ismapped()\n"
+        "    app._select_source('Dashboard')\n"
+        "    app.update()\n"
+        "    assert app._dashboard_dirty is False\n"
+        "    # Drill down into CA Final category cleanly\n"
+        "    app._drill_down_category('CA Final')\n"
+        "    app.update()\n"
+        "    assert app.grid_container.winfo_ismapped()\n"
+        "    assert app.inspector_shell.winfo_ismapped()\n"
+        "    assert app.back_dash_btn.winfo_ismapped()\n"
+        "    assert app.cat_var.get() == 'Category: CA Final'\n"
+        "    assert len(app._current_results) == 1\n"
+        "    # Open EditSummaryDialog and verify clean single Category selector\n"
+        "    dlg = EditSummaryDialog(app, db, app._current_results[0], app._on_summary_edited)\n"
+        "    dlg.update()\n"
+        "    assert dlg.topic_cat_var.get() == 'CA Final'\n"
+        "    assert not hasattr(dlg, 'subcat_menu')\n"
+        "    dlg.destroy()\n"
+        "    # Clicking PDF format bar switches directly to PDFs under Documents\n"
+        "    app._on_dashboard_format_selected('PDF')\n"
+        "    app.update()\n"
+        "    assert app.ext_var.get() == 'Type: PDF'\n"
+        "finally:\n"
+        "    app._on_close()\n"
+    )
+
+
+def test_theme_system_normalization_sync_and_transitions(tmp_path: Path) -> None:
+    import pytest
+    from doc_finder.ui import normalize_theme_mode
+
+    # 1. Theme normalization validation & edge cases
+    assert normalize_theme_mode("Dark") == "Dark"
+    assert normalize_theme_mode("  light  ") == "Light"
+    assert normalize_theme_mode("DARK") == "Dark"
+    for bad in ("", "   ", "day", "default", "sunset", None, 123):
+        with pytest.raises(ValueError):
+            normalize_theme_mode(bad)
+
+    db_path = tmp_path / "theme_transitions.db"
+    db = DocumentDatabase(db_path)
+    for f in db.get_watch_folders():
+        db.remove_watch_folder(f)
+    db.upsert_link(
+        url="https://www.youtube.com/watch?v=themecheck1",
+        platform="YouTube",
+        title="Theme Transition & State Check",
+        author="@ui_lab",
+        description="Checks dark/light, presets, custom colors, and state preservation.",
+        keywords="theme, ux",
+        content="Full transcript for theme verification.",
+        user_notes="Preserve this note across themes",
+    )
+
+    _run_ui_subprocess(
+        "from pathlib import Path\n"
+        "from doc_finder.database import DocumentDatabase\n"
+        "from doc_finder.ui import DesignStudioDialog, RecallDeskApp, _THEME, _TREE_PALETTES\n"
+        f"db = DocumentDatabase(Path({str(db_path)!r}))\n"
+        "app = RecallDeskApp(db, share_port=0)\n"
+        "try:\n"
+        "    app.update()\n"
+        "    app._select_source('All Sources')\n"
+        "    app.search_var.set('Theme')\n"
+        "    app._run_search(force=True)\n"
+        "    app.update()\n"
+        "    assert len(app._current_results) == 1\n"
+        "    # Invalid theme inputs are rejected safely without changing state\n"
+        "    assert app._switch_theme('day') is False\n"
+        "    assert app._current_theme == 'Dark' and app.theme_var.get() == 'Dark'\n"
+        "    assert app._switch_theme('') is False\n"
+        "    assert 'expected' in app.status_label.cget('text').lower()\n"
+        "    # No-op when switching to already active theme\n"
+        "    assert app._switch_theme('dark') is True\n"
+        "    # Dark -> Light -> Dark with open SettingsDialog & state preservation\n"
+        "    app._open_settings_dialog()\n"
+        "    sdlg = app._settings_dialog\n"
+        "    assert sdlg is not None and sdlg.winfo_exists()\n"
+        "    seg_before = sdlg.theme_seg\n"
+        "    assert app._switch_theme('  light ') is True\n"
+        "    app.update()\n"
+        "    assert sdlg.theme_seg is seg_before and sdlg.theme_seg.winfo_exists()\n"
+        "    assert sdlg.state() == 'normal' and bool(sdlg.winfo_viewable())\n"
+        "    assert app.state() == 'normal' and bool(app.winfo_viewable())\n"
+        "    assert app._current_theme == 'Light' and app.theme_var.get() == 'Light'\n"
+        "    assert 'Light' in app.status_label.cget('text')\n"
+        "    assert app.search_var.get() == 'Theme'\n"
+        "    assert app._selected_item is not None and app._selected_item.user_notes == 'Preserve this note across themes'\n"
+        "    assert app.tree._header_canvas.cget('bg').upper() == _TREE_PALETTES['Light']['tree_head'].upper()\n"
+        "    assert app._switch_theme('Dark') is True\n"
+        "    app.update()\n"
+        "    assert sdlg.state() == 'normal' and bool(sdlg.winfo_viewable())\n"
+        "    assert app._current_theme == 'Dark' and app.theme_var.get() == 'Dark'\n"
+        "    assert app.tree._header_canvas.cget('bg').upper() == _TREE_PALETTES['Dark']['tree_head'].upper()\n"
+        "    sdlg.destroy()\n"
+        "    app.update()\n"
+        "    assert app.grab_current() is None\n"
+        "    # Preset application + custom color + mode toggle + Cancel rollback\n"
+        "    app._open_design_studio()\n"
+        "    studio = app._design_studio\n"
+        "    assert studio is not None and studio.winfo_exists()\n"
+        "    studio._on_preset_selected('Emerald Minimal')\n"
+        "    assert _THEME['bg'][1].upper() == '#0B1613'\n"
+        "    assert studio.cget('fg_color') == _THEME['bg']\n"
+        "    studio._on_mode_switched('Light')\n"
+        "    studio._draft.light_bg = '#FAF5FF'\n"
+        "    app.apply_design_live(studio._draft, rebuild=False)\n"
+        "    assert _THEME['bg'][0].upper() == '#FAF5FF'\n"
+        "    studio._cancel_and_close()\n"
+        "    app.update()\n"
+        "    # Cancel reverts both custom colors and theme mode back to original Dark default\n"
+        "    assert app._current_theme == 'Dark'\n"
+        "    assert _THEME['bg'][1].upper() == '#0B1120'\n"
+        "    assert app.search_var.get() == 'Theme'\n"
+        "    assert app._selected_item is not None and app._selected_item.user_notes == 'Preserve this note across themes'\n"
+        "    # Verify sidebar & link actions remain interactive after all theme transitions\n"
+        "    app._nav_buttons['YouTube']._on_click()\n"
+        "    app.update()\n"
+        "    assert app._source_filter == 'YouTube' and len(app._current_results) == 1\n"
+        "    app._copy_selected_path()\n"
+        "    assert app.clipboard_get() == 'https://www.youtube.com/watch?v=themecheck1'\n"
+        "finally:\n"
+        "    app._on_close()\n"
+    )
+
+
+def test_device_locked_beta_licensing_and_activation_gate(tmp_path: Path, monkeypatch) -> None:
+    import base64
+    import datetime as dt
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+    from doc_finder import app as app_mod
+    from doc_finder.licensing import (
+        activate_license_token,
+        get_device_id,
+        load_and_verify_installed_license,
+        normalize_device_id,
+        sign_license_token,
+        verify_license_token,
+    )
+
+    # 1. Verify Device ID format & normalization
+    dev_a = "RDK-1122-3344-5566-7788"
+    dev_b = "RDK-AABB-CCDD-EEFF-0011"
+    assert normalize_device_id("1122334455667788") == dev_a
+    assert normalize_device_id("rdk-1122-3344-5566-7788") == dev_a
+    local_dev = get_device_id()
+    assert local_dev.startswith("RDK-") and len(local_dev) == 23
+
+    # 2. Test Ed25519 signing, hardware binding, expiry, tampering & anti-rollback
+    priv = Ed25519PrivateKey.generate()
+    pub_b64 = base64.urlsafe_b64encode(
+        priv.public_key().public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw)
+    ).decode("ascii").rstrip("=")
+
+    today = dt.date(2026, 12, 24)
+    token_a = sign_license_token(priv, device_id=dev_a, tester_name="Alice", days=30, issued_date=today)
+
+    # Valid on Tester A's device within 30 days
+    ok_a = verify_license_token(token_a, device_id=dev_a, public_key_b64=pub_b64, today=today)
+    assert ok_a.valid and ok_a.payload is not None and ok_a.payload.expires_at == "2027-01-23"
+
+    # Forwarded token rejected on Person B's PC
+    bad_b = verify_license_token(token_a, device_id=dev_b, public_key_b64=pub_b64, today=today)
+    assert not bad_b.valid and "another windows device" in bad_b.reason.lower()
+
+    # Tampered token rejected
+    tampered = token_a[:-4] + ("AAAA" if not token_a.endswith("AAAA") else "BBBB")
+    bad_tamper = verify_license_token(tampered, device_id=dev_a, public_key_b64=pub_b64, today=today)
+    assert not bad_tamper.valid
+
+    # Expired after 30 days (and guarded against simple clock rollback via max_seen_date)
+    expired = verify_license_token(token_a, device_id=dev_a, public_key_b64=pub_b64, today=dt.date(2027, 1, 24))
+    assert not expired.valid and "expired" in expired.reason.lower()
+    rollback = verify_license_token(
+        token_a,
+        device_id=dev_a,
+        public_key_b64=pub_b64,
+        today=today,
+        max_seen_date="2027-01-25",
+    )
+    assert not rollback.valid and "expired" in rollback.reason.lower()
+
+    # 3. Verify embedded public key + CLI enforcement & ActivationGateWindow with real private key if present
+    pem_path = Path(r"D:\Dev\apps\doc-finder\private_keys\recalldesk_beta_signing.pem")
+    if pem_path.exists():
+        lic_file = tmp_path / "beta_license.key"
+        db_path = tmp_path / "lic_test.db"
+        db = DocumentDatabase(db_path)
+
+        # CLI gate blocks unactivated usage when license enforcement is active
+        monkeypatch.setenv("RECALLDESK_REQUIRE_LICENSE", "1")
+        monkeypatch.setenv("RECALLDESK_TEST_DEVICE_ID", dev_a)
+        assert load_and_verify_installed_license(db, license_path=lic_file).valid is False
+
+        # CLI fails with exit code 2 when app data dir has no license
+        monkeypatch.setattr("doc_finder.licensing.get_default_license_path", lambda: lic_file)
+        rc = app_mod.main(["--db", str(db_path), "--search", "anything"])
+        assert rc == 2
+
+        # Wrong-device key cannot activate
+        wrong_tok = sign_license_token(pem_path, device_id=dev_b, tester_name="OtherPC", days=30)
+        assert activate_license_token(wrong_tok, db=db, license_path=lic_file).valid is False
+        assert not lic_file.exists()
+
+        # ActivationGateWindow UI flow: reject wrong key then accept Tester A key
+        valid_tok = sign_license_token(pem_path, device_id=dev_a, tester_name="TesterA", days=30)
+        _run_ui_subprocess(
+            "import os\n"
+            "from pathlib import Path\n"
+            "from doc_finder.database import DocumentDatabase\n"
+            "from doc_finder.ui import ActivationGateWindow\n"
+            f"os.environ['RECALLDESK_TEST_DEVICE_ID'] = {dev_a!r}\n"
+            f"db = DocumentDatabase(Path({str(db_path)!r}))\n"
+            f"lic_p = Path({str(lic_file)!r})\n"
+            "gate = ActivationGateWindow(db, license_path=lic_p)\n"
+            "try:\n"
+            "    gate.update()\n"
+            f"    assert gate.device_id == {dev_a!r}\n"
+            f"    gate.key_box.insert('1.0', {wrong_tok!r})\n"
+            "    gate._submit()\n"
+            "    assert gate.activated is False and not lic_p.exists()\n"
+            "    gate.key_box.delete('1.0', 'end')\n"
+            f"    gate.key_box.insert('1.0', {valid_tok!r})\n"
+            "    gate._submit()\n"
+            "    assert gate.activated is True and lic_p.exists()\n"
+            "finally:\n"
+            "    try:\n"
+            "        gate.destroy()\n"
+            "    except Exception:\n"
+            "        pass\n"
+        )
+
+        # CLI succeeds once activated for this device!
+        rc_ok = app_mod.main(["--db", str(db_path), "--search", "anything"])
+        assert rc_ok == 0
+
