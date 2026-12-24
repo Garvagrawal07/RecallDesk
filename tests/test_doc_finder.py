@@ -1491,3 +1491,144 @@ def test_device_locked_beta_licensing_and_activation_gate(tmp_path: Path, monkey
         rc_ok = app_mod.main(["--db", str(db_path), "--search", "anything"])
         assert rc_ok == 0
 
+
+def test_pwa_share_target_no_vpn_and_cloud_backup_restore(tmp_path: Path, monkeypatch) -> None:
+    import http.cookiejar
+    import time
+    import urllib.parse
+    import urllib.request
+    import zipfile
+
+    import doc_finder.share_server as ss
+    from doc_finder.cloud_backup import (
+        create_cloud_backup,
+        list_cloud_backups,
+        resolve_cloud_backup_dir,
+        restore_cloud_backup,
+        should_run_auto_backup,
+    )
+
+    monkeypatch.setattr(
+        ss,
+        "extract_link_info",
+        lambda url, user_note="": summarize_link_payload(
+            url=url,
+            platform=detect_platform(url),
+            title="Share Target Reel",
+            author="@creator",
+            body_text="No-VPN share target test",
+            shared_note=user_note,
+            fetch_note="mocked",
+        ),
+    )
+
+    db_path = tmp_path / "main.db"
+    db = DocumentDatabase(db_path)
+    for f in db.get_watch_folders():
+        db.remove_watch_folder(f)
+    notes_dir = tmp_path / "mobile_notes"
+    token = "pwatok/123+abc"
+
+    server = ss.ShareServerManager(db, port=18881, auth_token=token, notes_dir=notes_dir)
+    assert server.start()
+    try:
+        tok_q = urllib.parse.urlencode({"token": token})
+        cj = http.cookiejar.CookieJar()
+        opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(cj))
+
+        # 1. Manifest embeds token in /share-target/<token> path so Chrome GET form won't strip it
+        with opener.open(f"http://127.0.0.1:{server.port}/manifest.webmanifest?{tok_q}", timeout=5) as resp:
+            manifest = json.loads(resp.read().decode("utf-8"))
+        action = manifest["share_target"]["action"]
+        assert action == f"/share-target/{urllib.parse.quote(token, safe='')}"
+
+        # 2. Simulate Chrome GET share_target submission (no ?token= query parameter at all!)
+        shared_q = urllib.parse.urlencode({
+            "title": "Shared Clip",
+            "text": "Check this video",
+            "url": "https://www.instagram.com/reel/ShareTargetOK/",
+        })
+        with opener.open(f"http://127.0.0.1:{server.port}{action}?{shared_q}", timeout=5) as resp:
+            page_html = resp.read().decode("utf-8")
+        assert resp.status == 200
+        assert "ShareTargetOK" in page_html
+        assert "hydrateFromQueryParams" in page_html
+
+        # 3. Auth cookie from step 2 authorizes subsequent POST /save without explicit token header/query
+        post_req = urllib.request.Request(
+            f"http://127.0.0.1:{server.port}/save",
+            data=json.dumps({"text": "Offline-ready mobile quick note", "title": "Cookie Memo", "note": "backup_tag"}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with opener.open(post_req, timeout=5) as resp:
+            res = json.loads(resp.read().decode("utf-8"))
+        assert res["ok"] is True and res["kind"] == "note"
+
+        # 4. /sw.js precaches /share-target/<token> for offline support
+        with opener.open(f"http://127.0.0.1:{server.port}/sw.js?{tok_q}", timeout=5) as resp:
+            sw_js = resp.read().decode("utf-8")
+        assert "/share-target/" in sw_js
+    finally:
+        server.stop()
+
+    # 5. Google Drive Cloud Backup: creates atomic zip (DB + notes + manifest), prunes old, restores wiped DB
+    backup_dir = tmp_path / "GoogleDrive" / "RecallDesk Backups"
+    backup_dir.parent.mkdir(parents=True)
+    db.set_setting("cloud_backup_dir", str(backup_dir))
+    db.set_setting("cloud_backup_enabled", "1")
+    assert resolve_cloud_backup_dir(db) == backup_dir
+    assert should_run_auto_backup(db) is True
+
+    bk1 = create_cloud_backup(db, backup_dir=backup_dir, mobile_notes_dir=notes_dir, keep_latest=2)
+    assert bk1.archive_path.exists()
+    assert bk1.notes_count == 1
+    assert should_run_auto_backup(db) is False
+    with zipfile.ZipFile(bk1.archive_path, "r") as zf:
+        names = zf.namelist()
+    assert "database/recalldesk.db" in names and "manifest.json" in names
+    assert any(n.startswith("mobile_notes/") and n.endswith(".md") for n in names)
+
+    # Create 2 more backups to verify pruning keeps at most 2 archives
+    time.sleep(0.02)
+    create_cloud_backup(db, backup_dir=backup_dir, mobile_notes_dir=notes_dir, keep_latest=2)
+    time.sleep(0.02)
+    bk_latest = create_cloud_backup(db, backup_dir=backup_dir, mobile_notes_dir=notes_dir, keep_latest=2)
+    assert len(list_cloud_backups(backup_dir)) == 2
+
+    # Delete data locally then restore from Google Drive backup archive
+    docs = db.search("backup_tag")
+    assert len(docs) == 1
+    db.delete_document(docs[0].doc_id)
+    for md in notes_dir.glob("*.md"):
+        md.unlink()
+    assert len(db.search("backup_tag")) == 0
+
+    restored = restore_cloud_backup(db, bk_latest.archive_path, mobile_notes_dir=notes_dir)
+    assert restored.restored_notes == 1
+    assert restored.pre_restore_snapshot.exists()
+    assert len(db.search("backup_tag")) == 1
+    assert len(list(notes_dir.glob("*.md"))) == 1
+
+    # 6. UI: ShareSetupDialog defaults to Wi-Fi (No VPN) when Tailscale Serve is inactive & exposes Cloud Backup controls
+    _run_ui_subprocess(
+        "from pathlib import Path\n"
+        "from doc_finder.database import DocumentDatabase\n"
+        "import doc_finder.share_server as ss\n"
+        "from doc_finder.ui import RecallDeskApp, ShareSetupDialog\n"
+        "ss.get_tailscale_status = lambda port=8765, token='': ss.TailscaleStatus(True, True, 'pc.ts.net', 'https://pc.ts.net/', False, 'Serve off')\n"
+        f"db = DocumentDatabase(Path({str(db_path)!r}))\n"
+        "app = RecallDeskApp(db, share_port=0)\n"
+        "try:\n"
+        "    app.update()\n"
+        "    dlg = ShareSetupDialog(app, db, app.share_port, app._share_token)\n"
+        "    dlg.update()\n"
+        "    assert dlg.qr_mode_var.get() == 'Wi-Fi (No VPN)'\n"
+        "    assert dlg.backup_path_lbl.winfo_exists()\n"
+        "    assert dlg.fw_action_btn.winfo_exists()\n"
+        "    dlg.destroy()\n"
+        "finally:\n"
+        "    app._on_close()\n"
+    )
+
+

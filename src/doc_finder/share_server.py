@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import hmac
 import html
+import http.cookies
 import json
 import os
 import re
@@ -48,6 +49,69 @@ def get_lan_ip() -> str:
             return sock.getsockname()[0]
     except OSError:
         return "127.0.0.1"
+
+
+def get_lan_hostname() -> str:
+    """Return mDNS-friendly hostname for local Wi-Fi URLs (no VPN needed)."""
+    host = socket.gethostname().strip()
+    if not host:
+        return get_lan_ip()
+    return host if host.lower().endswith(".local") else f"{host}.local"
+
+
+FIREWALL_RULE_NAME = "RecallDesk Mobile Share"
+
+
+def is_windows_firewall_port_allowed(port: int = DEFAULT_SHARE_PORT) -> bool:
+    """Check whether Windows Defender Firewall has an enabled allow rule for RecallDesk Share."""
+    if os.name != "nt":
+        return True
+    rc, out, _ = _run_quiet_cmd(
+        ["netsh", "advfirewall", "firewall", "show", "rule", f"name={FIREWALL_RULE_NAME}"],
+        timeout=3.0,
+    )
+    if rc == 0 and out:
+        low = out.lower()
+        if "enabled:" in low and "yes" in low and str(port) in low:
+            return True
+    return False
+
+
+def ensure_windows_firewall_rule(port: int = DEFAULT_SHARE_PORT) -> tuple[bool, str]:
+    """Ensure Windows Defender Firewall allows inbound TCP connections to RecallDesk on Wi-Fi."""
+    if os.name != "nt":
+        return True, "Firewall check skipped on non-Windows OS."
+    add_args = (
+        f'advfirewall firewall add rule name="{FIREWALL_RULE_NAME}" '
+        f"dir=in action=allow protocol=TCP localport={int(port)} profile=private,domain,public"
+    )
+    _run_quiet_cmd(["netsh", "advfirewall", "firewall", "delete", "rule", f"name={FIREWALL_RULE_NAME}"], timeout=4.0)
+    rc, _out, err = _run_quiet_cmd(["netsh", *add_args.split()], timeout=4.0)
+    if rc == 0 and is_windows_firewall_port_allowed(port):
+        return True, f"Windows Firewall opened for Wi-Fi port {port}."
+
+    # Standard user session needs UAC elevation for netsh firewall modification
+    ps_cmd = (
+        f"Start-Process -FilePath 'netsh' "
+        f"-ArgumentList 'advfirewall firewall delete rule name=\"{FIREWALL_RULE_NAME}\"' -WindowStyle Hidden -Wait; "
+        f"Start-Process -FilePath 'netsh' "
+        f"-ArgumentList 'advfirewall firewall add rule name=\"{FIREWALL_RULE_NAME}\" dir=in action=allow protocol=TCP localport={int(port)} profile=private,domain,public' "
+        f"-Verb RunAs -WindowStyle Hidden -Wait"
+    )
+    try:
+        subprocess.run(
+            ["powershell", "-NoProfile", "-Command", ps_cmd],
+            timeout=45.0,
+            capture_output=True,
+            text=True,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000),
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return False, f"Could not elevate Firewall rule: {exc}"
+
+    if is_windows_firewall_port_allowed(port):
+        return True, f"Windows Firewall opened for Wi-Fi port {port}."
+    return False, err or "Windows Firewall prompt was cancelled or blocked."
 
 
 @dataclass(frozen=True)
@@ -452,7 +516,7 @@ _SHARE_HTML = """<!doctype html>
           <button type="button" class="btn-sec" id="driveBtn">Save to Google Drive Inbox</button>
         </div>
       </div>
-      <a class="row-link" href="/mobile-setup?token={{TOKEN_Q}}">Android PWA &amp; Google Drive Inbox Setup →</a>
+      <a class="row-link" href="/mobile-setup?token={{TOKEN_Q}}">No-VPN Setup &amp; Google Drive Guide →</a>
     </div>
 
     <div class="card">
@@ -577,8 +641,26 @@ _SHARE_HTML = """<!doctype html>
           return;
         }
       } catch (_) {}
-      syncBadge.textContent = '● Offline Queue';
+      syncBadge.textContent = '● Offline / Drive';
       syncBadge.className = 'badge off';
+    }
+
+    function hydrateFromQueryParams() {
+      try {
+        const qp = new URLSearchParams(window.location.search);
+        const qpUrl = qp.get('url') || '';
+        const qpText = qp.get('text') || '';
+        const combined = [qpUrl, qpText].filter(Boolean).join('\n').trim();
+        if (!urlBox.value.trim() && combined) {
+          urlBox.value = combined;
+        }
+        if (!titleField.value.trim() && qp.get('title')) {
+          titleField.value = qp.get('title') || '';
+        }
+        if (!noteBox.value.trim() && qp.get('note')) {
+          noteBox.value = qp.get('note') || '';
+        }
+      } catch (_) {}
     }
 
     document.getElementById('pasteBtn').addEventListener('click', async () => {
@@ -663,6 +745,7 @@ _SHARE_HTML = """<!doctype html>
     if ('serviceWorker' in navigator) {
       navigator.serviceWorker.register('/sw.js?token=' + encodeURIComponent(TOKEN)).catch(() => {});
     }
+    hydrateFromQueryParams();
     window.addEventListener('online', () => checkOnlineAndSync());
     renderQueue();
     checkOnlineAndSync();
@@ -695,31 +778,30 @@ _MOBILE_SETUP_HTML = """<!doctype html>
   <div class="wrap">
     <a class="back" href="/?token={{TOKEN_Q}}">← Back to RecallDesk Mobile</a>
     <div class="card">
-      <h1>Android Hybrid Share (Tailscale HTTPS + Google Drive)</h1>
-      <p>Share straight from Instagram, YouTube, LinkedIn, or Chrome. Instant sync over <strong>Tailscale HTTPS</strong> when your PC is awake, plus offline phone queue &amp; <strong>Google Drive Inbox</strong> when your PC is off.</p>
+      <h1>Mobile ↔ Desktop Without Using a VPN</h1>
+      <p>Connect over <strong>Home Wi-Fi</strong> directly when at home, and use <strong>Google Drive Inbox + Cloud Backup</strong> anywhere on 4G/5G or when your PC is asleep — zero VPN toggling needed.</p>
     </div>
 
     <div class="card">
-      <h2>1. Native Android Share Menu (Tailscale HTTPS — Works on Wi-Fi &amp; 5G)</h2>
+      <h2>1. Home Wi-Fi Direct (No VPN — Fastest at Home)</h2>
       <ol>
-        <li>Install <strong>Tailscale</strong> on Windows &amp; Android (free) and sign in with the same account.</li>
-        <li>Open your <code>https://...ts.net/?token=...</code> RecallDesk link in <strong>Chrome on Android</strong>.</li>
-        <li>Tap Chrome menu <strong>⋮ → Install app</strong> (or <em>Add to home screen</em>).</li>
-        <li>Now <strong>RecallDesk</strong> appears directly in Android's native <strong>Share</strong> sheet!</li>
+        <li>Keep phone and PC on the same Wi-Fi (Firewall port open in RecallDesk → Phone &amp; Drive).</li>
+        <li>Open your local Wi-Fi QR link in Chrome on Android and tap <strong>⋮ → Add to home screen</strong> for one-tap capture.</li>
+        <li>For native Android <strong>Share</strong> sheet on Wi-Fi without VPN, install free <strong>HTTP Shortcuts</strong> and point it to the endpoint below.</li>
       </ol>
     </div>
 
     <div class="card">
-      <h2>2. Google Drive Offline Inbox (Works When PC Is Off)</h2>
+      <h2>2. Google Drive Inbox &amp; Backup (No VPN — Works Anywhere &amp; PC Off)</h2>
       <ol>
-        <li>If your PC is asleep when you share, the app saves to your <strong>Offline Queue</strong> automatically.</li>
-        <li>Tap <strong>Save to Google Drive Inbox</strong> inside RecallDesk Mobile and pick <strong>Drive → RecallDesk Inbox</strong> (or save any <code>.txt</code> / <code>.json</code> link file into <code>My Drive / RecallDesk Inbox</code>).</li>
-        <li>As soon as your PC wakes up, RecallDesk imports everything from Google Drive automatically every 20 seconds.</li>
+        <li>Save or share links/notes (<code>.txt</code>, <code>.url</code>, <code>.json</code>, or <code>.md</code>) into <strong>My Drive / RecallDesk Inbox</strong> from your phone, or tap <strong>Save to Google Drive Inbox</strong> above when offline.</li>
+        <li>Your PC checks Google Drive automatically every 20 seconds and imports everything as soon as it is awake.</li>
+        <li>RecallDesk also backs up your full database &amp; notes daily to <strong>My Drive / RecallDesk Backups</strong>.</li>
       </ol>
     </div>
 
     <div class="card">
-      <h2>3. Shortcuts / Automation API (Android HTTP Shortcuts &amp; iPhone)</h2>
+      <h2>3. HTTP Shortcuts / Automation API (Wi-Fi LAN or Optional HTTPS)</h2>
       <ol>
         <li>Method: <code>POST</code> → URL: <code id="epUrl">{{SAVE_ENDPOINT}}</code>
           <button class="btn" onclick="copyEl('epUrl', this)">Copy Endpoint URL</button>
@@ -727,7 +809,7 @@ _MOBILE_SETUP_HTML = """<!doctype html>
         <li>Header <code>X-RecallDesk-Token</code> = <code id="tokVal">{{TOKEN}}</code>
           <button class="btn" onclick="copyEl('tokVal', this)">Copy Token</button>
         </li>
-        <li>JSON Body (for HTTP Shortcuts / Apple Shortcuts): <code>{"text": "{share_text}", "note": ""}</code></li>
+        <li>JSON Body: <code>{"text": "{share_text}", "note": ""}</code></li>
       </ol>
     </div>
   </div>
@@ -779,6 +861,28 @@ class ShareServerManager:
                 return True
             return hmac.compare_digest(provided or "", expected_token)
 
+        def _extract_request_token(handler_self, path: str, params: dict[str, list[str]]) -> str:
+            q_tok = params.get("token", [""])[0]
+            if q_tok:
+                return q_tok
+            h_tok = handler_self.headers.get("X-RecallDesk-Token", "")
+            if h_tok:
+                return h_tok
+            if path.startswith("/share-target/"):
+                path_tok = urllib.parse.unquote(path[len("/share-target/"):].split("/", 1)[0])
+                if path_tok:
+                    return path_tok
+            raw_cookie = handler_self.headers.get("Cookie", "")
+            if raw_cookie:
+                jar = http.cookies.SimpleCookie()
+                try:
+                    jar.load(raw_cookie)
+                except http.cookies.CookieError:
+                    jar = None
+                if jar and "recalldesk_token" in jar:
+                    return urllib.parse.unquote(jar["recalldesk_token"].value)
+            return ""
+
         class Handler(BaseHTTPRequestHandler):
             def log_message(self, format, *args):  # noqa: A002
                 return
@@ -791,11 +895,25 @@ class ShareServerManager:
                 self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
                 self.send_header("Access-Control-Allow-Headers", "Content-Type, X-RecallDesk-Token")
 
-            def _send_bytes(self, status: int, content_type: str, payload: bytes, *, cors: bool = False) -> None:
+            def _send_bytes(
+                self,
+                status: int,
+                content_type: str,
+                payload: bytes,
+                *,
+                cors: bool = False,
+                auth_cookie: str = "",
+            ) -> None:
                 self.send_response(status)
                 self.send_header("Content-Type", content_type)
                 if cors:
                     self._send_cors()
+                if auth_cookie:
+                    safe_cookie = urllib.parse.quote(auth_cookie, safe="")
+                    self.send_header(
+                        "Set-Cookie",
+                        f"recalldesk_token={safe_cookie}; Path=/; SameSite=Lax; Max-Age=31536000",
+                    )
                 self.send_header("Content-Length", str(len(payload)))
                 self.end_headers()
                 self.wfile.write(payload)
@@ -840,9 +958,10 @@ class ShareServerManager:
                     sw_tok = urllib.parse.quote(params.get("token", [""])[0], safe="")
                     shell_url = f"/?token={sw_tok}" if sw_tok else "/"
                     manifest_url = f"/manifest.webmanifest?token={sw_tok}" if sw_tok else "/manifest.webmanifest"
+                    share_action_url = f"/share-target/{sw_tok}" if sw_tok else "/share-target"
                     sw = (
-                        "const CACHE='recalldesk-mobile-v2';\n"
-                        f"const PRECACHE={json.dumps([shell_url, '/icon.png', manifest_url])};\n"
+                        "const CACHE='recalldesk-mobile-v3';\n"
+                        f"const PRECACHE={json.dumps([shell_url, '/icon.png', manifest_url, share_action_url])};\n"
                         "self.addEventListener('install', e => {\n"
                         "  e.waitUntil(caches.open(CACHE).then(c => c.addAll(PRECACHE)).catch(()=>{}));\n"
                         "  self.skipWaiting();\n"
@@ -850,10 +969,13 @@ class ShareServerManager:
                         "self.addEventListener('activate', e => e.waitUntil(self.clients.claim()));\n"
                         "self.addEventListener('fetch', e => {\n"
                         "  if (e.request.method !== 'GET') return;\n"
+                        "  const reqUrl = new URL(e.request.url);\n"
                         "  e.respondWith(\n"
                         "    fetch(e.request).then(resp => {\n"
-                        "      const copy = resp.clone();\n"
-                        "      caches.open(CACHE).then(c => c.put(e.request, copy)).catch(()=>{});\n"
+                        "      if (resp && resp.ok && !reqUrl.pathname.startsWith('/share-target')) {\n"
+                        "        const copy = resp.clone();\n"
+                        "        caches.open(CACHE).then(c => c.put(e.request, copy)).catch(()=>{});\n"
+                        "      }\n"
                         "      return resp;\n"
                         "    }).catch(() => caches.match(e.request).then(m => m || caches.match("
                         + json.dumps(shell_url)
@@ -864,7 +986,7 @@ class ShareServerManager:
                     self._send_bytes(200, "application/javascript; charset=utf-8", sw)
                     return
 
-                req_token = params.get("token", [""])[0] or self.headers.get("X-RecallDesk-Token", "")
+                req_token = _extract_request_token(self, path, params)
                 if not is_authorized(req_token):
                     msg = b"Unauthorized: open RecallDesk -> Phone Share to scan the QR code or copy your tokenized URL."
                     self._send_bytes(403, "text/plain; charset=utf-8", msg)
@@ -875,13 +997,14 @@ class ShareServerManager:
                     manifest = {
                         "name": "RecallDesk Mobile Share",
                         "short_name": "RecallDesk",
+                        "scope": "/",
                         "start_url": f"/?token={tok_q}",
                         "display": "standalone",
                         "background_color": "#0B1120",
                         "theme_color": "#0B1120",
                         "icons": [{"src": "/icon.png", "sizes": "256x256", "type": "image/png"}],
                         "share_target": {
-                            "action": f"/share-target?token={tok_q}",
+                            "action": f"/share-target/{tok_q}",
                             "method": "GET",
                             "params": {"title": "title", "text": "text", "url": "url"},
                         },
@@ -920,7 +1043,12 @@ class ShareServerManager:
                         .replace("{{TOKEN}}", html.escape(expected_token))
                         .replace("{{SAVE_ENDPOINT}}", html.escape(save_ep))
                     )
-                    self._send_bytes(200, "text/html; charset=utf-8", setup_html.encode("utf-8"))
+                    self._send_bytes(
+                        200,
+                        "text/html; charset=utf-8",
+                        setup_html.encode("utf-8"),
+                        auth_cookie=expected_token,
+                    )
                     return
 
                 raw_url = params.get("url", [""])[0]
@@ -963,7 +1091,12 @@ class ShareServerManager:
                     .replace("{{TOKEN_Q}}", tok_q)
                     .replace("{{TOKEN_JS}}", json.dumps(expected_token))
                 )
-                self._send_bytes(200, "text/html; charset=utf-8", body.encode("utf-8"))
+                self._send_bytes(
+                    200,
+                    "text/html; charset=utf-8",
+                    body.encode("utf-8"),
+                    auth_cookie=expected_token,
+                )
 
             def do_POST(self):  # noqa: N802
                 try:
@@ -975,13 +1108,14 @@ class ShareServerManager:
                 ctype = (self.headers.get("Content-Type") or "").lower()
                 header_token = self.headers.get("X-RecallDesk-Token", "")
                 query_token = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query).get("token", [""])[0]
+                cookie_token = _extract_request_token(self, urllib.parse.urlsplit(self.path).path, {})
 
                 if "application/json" in ctype:
                     try:
                         payload = json.loads(raw_body or "{}")
                     except json.JSONDecodeError:
                         payload = {}
-                    body_token = str(payload.get("token") or header_token or query_token or "")
+                    body_token = str(payload.get("token") or header_token or query_token or cookie_token or "")
                     if not is_authorized(body_token):
                         self._send_json(403, {"ok": False, "message": "Unauthorized: invalid RecallDesk token."})
                         return
@@ -1010,7 +1144,7 @@ class ShareServerManager:
                     return
 
                 form = urllib.parse.parse_qs(raw_body)
-                form_token = (form.get("token") or [header_token or query_token])[0]
+                form_token = (form.get("token") or [header_token or query_token or cookie_token])[0]
                 if not is_authorized(form_token):
                     self.send_response(403)
                     self.end_headers()

@@ -47,8 +47,8 @@ def get_default_link_inbox_dir() -> Path:
     return get_user_data_dir() / "inbox_links"
 
 
-def get_default_cloud_inbox_dir() -> Path | None:
-    """Return synced cloud folder (Google Drive / OneDrive) inbox path if a sync drive exists."""
+def _detect_cloud_sync_root() -> Path | None:
+    """Return synced cloud folder root (Google Drive / OneDrive) if mounted."""
     candidates: list[Path] = []
     if os.name == "nt":
         candidates.append(Path(r"G:\My Drive"))
@@ -70,10 +70,22 @@ def get_default_cloud_inbox_dir() -> Path | None:
     for root in candidates:
         try:
             if root.exists() and root.is_dir():
-                return root / "RecallDesk Inbox"
+                return root
         except OSError:
             continue
     return None
+
+
+def get_default_cloud_inbox_dir() -> Path | None:
+    """Return synced cloud folder (Google Drive / OneDrive) inbox path if a sync drive exists."""
+    root = _detect_cloud_sync_root()
+    return (root / "RecallDesk Inbox") if root is not None else None
+
+
+def get_default_cloud_backup_dir() -> Path | None:
+    """Return synced cloud folder (Google Drive / OneDrive) backup directory if mounted."""
+    root = _detect_cloud_sync_root()
+    return (root / "RecallDesk Backups") if root is not None else None
 
 
 def get_default_mobile_notes_dir() -> Path:

@@ -23,6 +23,13 @@ from doc_finder.categorizer import (
     CATEGORY_ACCENTS,
     get_all_categories,
 )
+from doc_finder.cloud_backup import (
+    BACKUP_GLOB,
+    create_cloud_backup,
+    resolve_cloud_backup_dir,
+    restore_cloud_backup,
+    should_run_auto_backup,
+)
 from doc_finder.dashboard_view import ExecutiveDashboardCanvas
 from doc_finder.database import DocumentDatabase, SearchResult
 from doc_finder.design_config import (
@@ -55,6 +62,7 @@ from doc_finder.markdown_export import (
 )
 from doc_finder.paths import (
     get_available_drives,
+    get_default_cloud_backup_dir,
     get_default_cloud_inbox_dir,
     get_default_watch_folders,
 )
@@ -62,9 +70,12 @@ from doc_finder.share_server import (
     DEFAULT_SHARE_PORT,
     ShareServerManager,
     enable_tailscale_serve,
+    ensure_windows_firewall_rule,
     get_bookmarklet_code,
+    get_lan_hostname,
     get_lan_ip,
     get_tailscale_status,
+    is_windows_firewall_port_allowed,
     make_qr_pil_image,
     save_link_from_payload,
 )
@@ -1304,7 +1315,7 @@ class ShareSetupDialog(_SafeCTkToplevel):
         mob_hdr.pack(fill="x", padx=12, pady=(10, 4))
         ctk.CTkLabel(
             mob_hdr,
-            text="1. Instant Mobile Share (Tailscale HTTPS + Wi-Fi LAN)",
+            text="1. Instant Mobile Share (Home Wi-Fi Direct — No VPN Required)",
             font=ctk.CTkFont(family=ff, size=FS_UI, weight="bold"),
             text_color=_THEME["text"],
         ).pack(side="left")
@@ -1318,10 +1329,10 @@ class ShareSetupDialog(_SafeCTkToplevel):
         )
         self.lan_status_pill.pack(side="right")
 
-        self.lan_var = ctk.BooleanVar(value=(db.get_setting("lan_sharing_enabled", "0") == "1"))
+        self.lan_var = ctk.BooleanVar(value=(db.get_setting("lan_sharing_enabled", "1") != "0"))
         ctk.CTkSwitch(
             mob_card,
-            text="Allow Phone on Local Wi-Fi (LAN) — optional fallback alongside Tailscale HTTPS",
+            text="Allow Phone on Home Wi-Fi (No VPN needed — token protected)",
             font=ctk.CTkFont(family=ff, size=FS_UI),
             text_color=_THEME["text"],
             progress_color=_THEME["primary"],
@@ -1337,11 +1348,15 @@ class ShareSetupDialog(_SafeCTkToplevel):
             font=ctk.CTkFont(family=ff, size=FS_CAPTION, weight="bold"),
             text_color=_THEME["muted"],
         ).pack(side="left", padx=(0, 8))
-        default_mode = "Tailscale HTTPS" if self._tailscale.https_url else "Local Wi-Fi"
+        default_mode = (
+            "Tailscale HTTPS"
+            if (self._tailscale.https_url and self._tailscale.serve_active)
+            else "Wi-Fi (No VPN)"
+        )
         self.qr_mode_var = ctk.StringVar(value=default_mode)
         self.qr_mode_seg = ctk.CTkSegmentedButton(
             mode_row,
-            values=["Tailscale HTTPS", "Local Wi-Fi"],
+            values=["Wi-Fi (No VPN)", "Tailscale HTTPS"],
             variable=self.qr_mode_var,
             font=ctk.CTkFont(family=ff, size=FS_CAPTION, weight="bold"),
             selected_color=_THEME["primary"],
@@ -1363,10 +1378,24 @@ class ShareSetupDialog(_SafeCTkToplevel):
             command=self._handle_tailscale_action,
         )
         self.ts_action_btn.pack(side="right", padx=(6, 0))
+        self.fw_action_btn = ctk.CTkButton(
+            mode_row,
+            text="Firewall",
+            height=28,
+            corner_radius=8,
+            fg_color=_THEME["surface"],
+            hover_color=_THEME["selected"],
+            border_width=1,
+            border_color=_THEME["border"],
+            text_color=_THEME["text"],
+            font=ctk.CTkFont(family=ff, size=FS_CAPTION, weight="bold"),
+            command=self._handle_firewall_action,
+        )
+        self.fw_action_btn.pack(side="right", padx=(6, 0))
         ctk.CTkButton(
             mode_row,
             text="Refresh",
-            width=72,
+            width=68,
             height=28,
             corner_radius=8,
             fg_color="transparent",
@@ -1402,7 +1431,7 @@ class ShareSetupDialog(_SafeCTkToplevel):
 
         ctk.CTkLabel(
             mob_info,
-            text="Open the QR URL in Chrome on Android → tap ⋮ → Install app. Works on Wi-Fi & 5G, and automatically queues to Google Drive Inbox if your PC is off:",
+            text="Scan on Home Wi-Fi (zero VPN) — or use Google Drive below anywhere on 5G/offline:",
             wraplength=510,
             justify="left",
             font=ctk.CTkFont(family=ff, size=FS_CAPTION),
@@ -1537,14 +1566,14 @@ class ShareSetupDialog(_SafeCTkToplevel):
             command=lambda: self._copy(bookmarklet, "Copied bookmarklet."),
         ).pack(side="right")
 
-        # ── 3. Google Drive / Cloud Offline Inbox ──────────────────────────────
+        # ── 3. Google Drive Inbox & Automatic Backup (No VPN) ─────────────────
         wa_card = ctk.CTkFrame(body, corner_radius=10, fg_color=_THEME["panel"], border_width=1, border_color=_THEME["border"])
         wa_card.pack(fill="x", padx=8, pady=4)
         wa_hdr = ctk.CTkFrame(wa_card, fg_color="transparent")
         wa_hdr.pack(fill="x", padx=12, pady=(8, 2))
         ctk.CTkLabel(
             wa_hdr,
-            text="3. Google Drive Offline Inbox (Syncs Shares Made While PC Was Off)",
+            text="3. Google Drive Sync & Cloud Backup (No VPN — Works Anywhere)",
             font=ctk.CTkFont(family=ff, size=FS_UI, weight="bold"),
             text_color=_THEME["text"],
         ).pack(side="left")
@@ -1552,7 +1581,7 @@ class ShareSetupDialog(_SafeCTkToplevel):
         self.cloud_var = ctk.BooleanVar(value=(db.get_setting("cloud_inbox_enabled", "1") != "0"))
         ctk.CTkSwitch(
             wa_card,
-            text="Auto-watch Cloud Inbox every 20s (.json / .txt / .url / .md)",
+            text="Phone → PC Inbox: Auto-import every 20s (.json / .txt / .url / .md)",
             font=ctk.CTkFont(family=ff, size=FS_UI),
             text_color=_THEME["text"],
             progress_color=_THEME["primary"],
@@ -1612,7 +1641,86 @@ class ShareSetupDialog(_SafeCTkToplevel):
             command=self._import_cloud_now,
         ).pack(side="left")
 
+        ctk.CTkFrame(wa_card, height=1, fg_color=_THEME["border"]).pack(fill="x", padx=12, pady=(2, 8))
+
+        self.backup_var = ctk.BooleanVar(value=(db.get_setting("cloud_backup_enabled", "1") != "0"))
+        ctk.CTkSwitch(
+            wa_card,
+            text="PC → Google Drive Backup: Auto-backup library DB & mobile notes daily",
+            font=ctk.CTkFont(family=ff, size=FS_UI),
+            text_color=_THEME["text"],
+            progress_color=_THEME["primary"],
+            variable=self.backup_var,
+            command=self._toggle_cloud_backup,
+        ).pack(anchor="w", padx=12, pady=(0, 4))
+
+        self.backup_path_lbl = ctk.CTkLabel(
+            wa_card,
+            text="",
+            wraplength=700,
+            justify="left",
+            font=ctk.CTkFont(family=ff, size=FS_CAPTION),
+            text_color=_THEME["muted"],
+        )
+        self.backup_path_lbl.pack(anchor="w", padx=12, pady=(0, 6))
+
+        bk_btns = ctk.CTkFrame(wa_card, fg_color="transparent")
+        bk_btns.pack(fill="x", padx=12, pady=(0, 12))
+        ctk.CTkButton(
+            bk_btns,
+            text="Back Up Now",
+            width=116,
+            height=28,
+            corner_radius=8,
+            fg_color=_THEME["primary"],
+            hover_color=_THEME["primary_hover"],
+            text_color="#FFFFFF",
+            font=ctk.CTkFont(family=ff, size=FS_CAPTION, weight="bold"),
+            command=self._backup_now,
+        ).pack(side="left", padx=(0, 6))
+        ctk.CTkButton(
+            bk_btns,
+            text="Restore Backup…",
+            width=128,
+            height=28,
+            corner_radius=8,
+            fg_color=_THEME["surface"],
+            hover_color=_THEME["selected"],
+            border_width=1,
+            border_color=_THEME["border"],
+            text_color=_THEME["text"],
+            font=ctk.CTkFont(family=ff, size=FS_CAPTION, weight="bold"),
+            command=self._restore_backup_dialog,
+        ).pack(side="left", padx=(0, 6))
+        ctk.CTkButton(
+            bk_btns,
+            text="Open Backups",
+            width=116,
+            height=28,
+            corner_radius=8,
+            fg_color="transparent",
+            border_width=1,
+            border_color=_THEME["border"],
+            text_color=_THEME["text"],
+            font=ctk.CTkFont(family=ff, size=FS_CAPTION),
+            command=self._open_cloud_backup_folder,
+        ).pack(side="left", padx=(0, 6))
+        ctk.CTkButton(
+            bk_btns,
+            text="Change Folder…",
+            width=118,
+            height=28,
+            corner_radius=8,
+            fg_color="transparent",
+            border_width=1,
+            border_color=_THEME["border"],
+            text_color=_THEME["text"],
+            font=ctk.CTkFont(family=ff, size=FS_CAPTION),
+            command=self._choose_cloud_backup_folder,
+        ).pack(side="left")
+
         self._refresh_cloud_inbox_label()
+        self._refresh_cloud_backup_label()
 
     def _refresh_share_endpoints(self, *, rescan_tailscale: bool = False) -> None:
         effective_port = self.port or DEFAULT_SHARE_PORT
@@ -1622,7 +1730,9 @@ class ShareSetupDialog(_SafeCTkToplevel):
                 self.qr_mode_var.set("Tailscale HTTPS")
         ts = self._tailscale
         lan_ip = get_lan_ip()
+        lan_host = get_lan_hostname()
         lan_url = f"http://{lan_ip}:{effective_port}/?{self._tok_q}"
+        lan_mdns_url = f"http://{lan_host}:{effective_port}/?{self._tok_q}"
         lan_ep = f"http://{lan_ip}:{effective_port}/save"
 
         use_ts = self.qr_mode_var.get() == "Tailscale HTTPS" and bool(ts.https_url)
@@ -1633,32 +1743,48 @@ class ShareSetupDialog(_SafeCTkToplevel):
             self._active_url = lan_url
             self._active_save_ep = lan_ep
 
-        if not ts.installed:
-            self.ts_status_lbl.configure(
-                text="Tailscale HTTPS: Not installed on PC yet (install free Tailscale on Windows & Android for permanent HTTPS anywhere).",
-                text_color=_THEME["muted"],
-            )
-            self.ts_action_btn.configure(text="Get Tailscale (Free)")
-        elif not ts.running:
-            self.ts_status_lbl.configure(
-                text=f"Tailscale HTTPS: {ts.detail}. Sign in to Tailscale on this PC, then click Refresh.",
-                text_color=("#B45309", "#FCD34D"),
-            )
-            self.ts_action_btn.configure(text="Open Tailscale")
-        elif not ts.serve_active:
-            self.ts_status_lbl.configure(
-                text=f"Tailscale Connected ({ts.dns_name}) — click 'Enable Tailscale HTTPS' to expose RecallDesk cleanly over HTTPS.",
-                text_color=("#B45309", "#FCD34D"),
-            )
-            self.ts_action_btn.configure(text="Enable Tailscale HTTPS")
+        fw_ok = is_windows_firewall_port_allowed(effective_port)
+        if fw_ok:
+            self.fw_action_btn.configure(text="Firewall Open ✓", text_color=("#15803D", "#4ADE80"))
         else:
-            self.ts_status_lbl.configure(
-                text=f"Tailscale HTTPS Ready: https://{ts.dns_name} (private to your Tailscale devices)",
-                text_color=("#15803D", "#4ADE80"),
-            )
-            self.ts_action_btn.configure(text="HTTPS Active ✓")
+            self.fw_action_btn.configure(text="Allow Wi-Fi Port", text_color=("#B45309", "#FCD34D"))
 
-        mode_hint = "Tailscale HTTPS" if use_ts else "Local Wi-Fi LAN"
+        if use_ts:
+            if not ts.installed:
+                self.ts_status_lbl.configure(
+                    text="Optional Tailscale HTTPS: Not installed (Home Wi-Fi & Google Drive already work with no VPN).",
+                    text_color=_THEME["muted"],
+                )
+                self.ts_action_btn.configure(text="Get Tailscale")
+            elif not ts.running:
+                self.ts_status_lbl.configure(
+                    text=f"Optional Tailscale HTTPS: {ts.detail}.",
+                    text_color=("#B45309", "#FCD34D"),
+                )
+                self.ts_action_btn.configure(text="Open Tailscale")
+            elif not ts.serve_active:
+                self.ts_status_lbl.configure(
+                    text=f"Optional Tailscale Connected ({ts.dns_name}) — click Enable HTTPS if needed.",
+                    text_color=("#B45309", "#FCD34D"),
+                )
+                self.ts_action_btn.configure(text="Enable HTTPS")
+            else:
+                self.ts_status_lbl.configure(
+                    text=f"Tailscale HTTPS Ready: https://{ts.dns_name}",
+                    text_color=("#15803D", "#4ADE80"),
+                )
+                self.ts_action_btn.configure(text="HTTPS Active ✓")
+        else:
+            fw_note = "Firewall open" if fw_ok else "Click 'Allow Wi-Fi Port' once if phone cannot connect"
+            self.ts_status_lbl.configure(
+                text=f"No-VPN Home Wi-Fi Mode ({fw_note}) · mDNS: {lan_mdns_url}",
+                text_color=("#15803D", "#4ADE80") if fw_ok else ("#B45309", "#FCD34D"),
+            )
+            self.ts_action_btn.configure(
+                text="HTTPS Active ✓" if (ts.running and ts.serve_active) else "Optional VPN"
+            )
+
+        mode_hint = "Tailscale HTTPS" if use_ts else "Home Wi-Fi (No VPN)"
         self.mobile_url_lbl.configure(
             text=f"Phone URL ({mode_hint}): {self._active_url}\nSave API (Shortcuts): {self._active_save_ep}"
         )
@@ -1667,13 +1793,22 @@ class ShareSetupDialog(_SafeCTkToplevel):
         self.qr_label.configure(image=self._qr_ctk_img)
         self._refresh_lan_badge()
 
+    def _handle_firewall_action(self) -> None:
+        effective_port = self.port or DEFAULT_SHARE_PORT
+        ok, msg = ensure_windows_firewall_rule(effective_port)
+        self._refresh_share_endpoints()
+        self.feedback.configure(text=msg if ok else f"Firewall: {msg}")
+
     def _handle_tailscale_action(self) -> None:
+        self.qr_mode_var.set("Tailscale HTTPS")
         ts = self._tailscale
         if not ts.installed:
             webbrowser.open("https://tailscale.com/download")
-            self.feedback.configure(text="Opened Tailscale download page. Install & sign in, then click Refresh.")
+            self._refresh_share_endpoints()
+            self.feedback.configure(text="Opened Tailscale download page. (Wi-Fi & Google Drive work without VPN.)")
             return
         if not ts.running:
+            self._refresh_share_endpoints()
             self.feedback.configure(text="Open the Tailscale tray app in Windows and sign in, then click Refresh.")
             return
         effective_port = self.port or DEFAULT_SHARE_PORT
@@ -1775,6 +1910,94 @@ class ShareSetupDialog(_SafeCTkToplevel):
             self.feedback.configure(text=f"Checked {target.name} ({errs} file error(s)).")
         else:
             self.feedback.configure(text=f"No new shares waiting in {target.name}.")
+
+    def _refresh_cloud_backup_label(self) -> None:
+        resolved = resolve_cloud_backup_dir(self.db)
+        last_iso = self.db.get_setting("last_cloud_backup_utc", "").strip()
+        last_txt = f" · Last backup: {last_iso[:16].replace('T', ' ')} UTC" if last_iso else " · Not backed up yet"
+        if not self.backup_var.get():
+            self.backup_path_lbl.configure(text=f"Auto-backup paused{last_txt}")
+        elif resolved is not None:
+            self.backup_path_lbl.configure(text=f"Backup folder: {resolved}{last_txt}")
+        else:
+            auto_dir = get_default_cloud_backup_dir()
+            hint = str(auto_dir) if auto_dir else "No Google Drive / OneDrive detected — click Change Folder…"
+            self.backup_path_lbl.configure(text=f"Backup path: {hint}")
+
+    def _toggle_cloud_backup(self) -> None:
+        enabled = bool(self.backup_var.get())
+        self.db.set_setting("cloud_backup_enabled", "1" if enabled else "0")
+        self._refresh_cloud_backup_label()
+        self.feedback.configure(
+            text="Daily Google Drive backup enabled." if enabled else "Google Drive auto-backup paused."
+        )
+
+    def _open_cloud_backup_folder(self) -> None:
+        target = resolve_cloud_backup_dir(self.db) or get_default_cloud_backup_dir()
+        if target is None:
+            self.feedback.configure(text="No Google Drive / Cloud Backup folder configured.")
+            return
+        try:
+            target.mkdir(parents=True, exist_ok=True)
+            if os.name == "nt":
+                os.startfile(str(target))  # type: ignore[attr-defined]
+            self.feedback.configure(text=f"Opened {target}")
+        except OSError as exc:
+            self.feedback.configure(text=f"Could not open folder: {exc}")
+
+    def _choose_cloud_backup_folder(self) -> None:
+        initial = str(resolve_cloud_backup_dir(self.db) or get_default_cloud_backup_dir() or Path.home())
+        chosen = filedialog.askdirectory(parent=self, initialdir=initial, title="Choose Google Drive / Cloud Backup Folder")
+        if not chosen:
+            return
+        self.db.set_setting("cloud_backup_dir", chosen)
+        self.db.set_setting("cloud_backup_enabled", "1")
+        self.backup_var.set(True)
+        self._refresh_cloud_backup_label()
+        self.feedback.configure(text=f"Backup folder set to {chosen}")
+
+    def _backup_now(self) -> None:
+        target = resolve_cloud_backup_dir(self.db) or get_default_cloud_backup_dir()
+        if target is None:
+            self.feedback.configure(text="Choose a Google Drive / Cloud Backup folder first.")
+            return
+        try:
+            res = create_cloud_backup(self.db, backup_dir=target)
+            self._refresh_cloud_backup_label()
+            kb = max(1, res.size_bytes // 1024)
+            msg = f"Backed up ({res.doc_count} docs, {res.link_count} links, {res.notes_count} notes, {kb} KB)."
+            self.feedback.configure(text=msg)
+            self.master_app.status_label.configure(text=f"Google Drive backup saved: {res.archive_path.name}")
+        except Exception as exc:
+            self.feedback.configure(text=f"Backup failed: {exc}")
+
+    def _restore_backup_dialog(self) -> None:
+        initial = str(resolve_cloud_backup_dir(self.db) or get_default_cloud_backup_dir() or Path.home())
+        chosen = filedialog.askopenfilename(
+            parent=self,
+            initialdir=initial,
+            title="Select RecallDesk Backup Archive",
+            filetypes=[("RecallDesk Backup", f"{BACKUP_GLOB} *.zip *.db"), ("All files", "*.*")],
+        )
+        if not chosen:
+            return
+        if not messagebox.askyesno(
+            "Restore RecallDesk Backup?",
+            f"Restore library database and mobile notes from:\n{Path(chosen).name}\n\n"
+            "A safety snapshot of your current database will be saved locally first.",
+            parent=self,
+        ):
+            return
+        try:
+            res = restore_cloud_backup(self.db, Path(chosen))
+            self.master_app._refresh_categories()
+            self.master_app._run_search(force=True)
+            self._refresh_cloud_backup_label()
+            self.feedback.configure(
+                text=f"Restored {res.doc_count} docs, {res.link_count} links, {res.restored_notes} notes."
+            )
+        except Exception as exc:
+            self.feedback.configure(text=f"Restore failed: {exc}")
 
     def _copy(self, value: str, msg: str) -> None:
         self.master_app.clipboard_clear()
@@ -1922,19 +2145,25 @@ class SettingsDialog(_SafeCTkToplevel):
             text_color=_THEME["muted"],
         ).pack(anchor="w", padx=16, pady=(12, 6))
         port_txt = (
-            f"Sharing on (port {master.share_port})"
+            f"Wi-Fi & Mobile sharing on (port {master.share_port})"
             if getattr(master, "_share_running", False)
             else "Local share server offline"
         )
+        bk_dir = resolve_cloud_backup_dir(master.db)
+        bk_txt = f"Google Drive Backup: {bk_dir}" if bk_dir else "Google Drive Backup not configured"
         ctk.CTkLabel(
             share_card,
-            text=f"{port_txt} · Browser bookmarklet & mobile Wi-Fi endpoint.",
+            text=f"{port_txt} · {bk_txt}",
+            wraplength=560,
+            justify="left",
             font=ctk.CTkFont(family=ff, size=FS_UI),
             text_color=_THEME["text"],
         ).pack(anchor="w", padx=16, pady=(0, 10))
+        share_btns = ctk.CTkFrame(share_card, fg_color="transparent")
+        share_btns.pack(anchor="w", padx=16, pady=(0, 14))
         ctk.CTkButton(
-            share_card,
-            text="Open Sharing & Bookmarklet Setup…",
+            share_btns,
+            text="Open Phone & Google Drive Setup…",
             height=36,
             corner_radius=10,
             fg_color="transparent",
@@ -1943,7 +2172,18 @@ class SettingsDialog(_SafeCTkToplevel):
             text_color=_THEME["text"],
             font=ctk.CTkFont(family=ff, size=FS_UI),
             command=lambda: [self.destroy(), master._open_share_dialog()],
-        ).pack(anchor="w", padx=16, pady=(0, 14))
+        ).pack(side="left", padx=(0, 8))
+        ctk.CTkButton(
+            share_btns,
+            text="Back Up to Drive Now",
+            height=36,
+            corner_radius=10,
+            fg_color=_THEME["primary"],
+            hover_color=_THEME["primary_hover"],
+            text_color="#FFFFFF",
+            font=ctk.CTkFont(family=ff, size=FS_UI),
+            command=lambda: [master._trigger_cloud_backup_async(), self.destroy()],
+        ).pack(side="left")
 
         lic = load_and_verify_installed_license(master.db)
         lic_txt = lic.reason if lic.valid else f"Device ID: {lic.device_id} (Developer Mode)"
@@ -2757,7 +2997,7 @@ class RecallDeskApp(ctk.CTk):
         self.protocol("WM_DELETE_WINDOW", self._on_close)
 
         self._share_token = self.db.get_or_create_share_token()
-        lan_enabled = self.db.get_setting("lan_sharing_enabled", "0") == "1"
+        lan_enabled = self.db.get_setting("lan_sharing_enabled", "1") != "0"
         self.share_server = ShareServerManager(
             self.db,
             port=self.share_port,
@@ -4893,8 +5133,34 @@ class RecallDeskApp(ctk.CTk):
                 on_progress=lambda msg: self._safe_ui_call(lambda m=msg: self.status_label.configure(text=m)),
             )
             self._safe_ui_call(lambda: self._on_sync_complete(stats))
+            if should_run_auto_backup(self.db):
+                try:
+                    bk = create_cloud_backup(self.db)
+                    self._safe_ui_call(
+                        lambda name=bk.archive_path.name: self.status_label.configure(
+                            text=f"Synced & backed up to Google Drive ({name})"
+                        )
+                    )
+                except Exception:
+                    pass
         finally:
             self._sync_lock.release()
+
+    def _trigger_cloud_backup_async(self) -> None:
+        def worker() -> None:
+            try:
+                res = create_cloud_backup(self.db)
+                self._safe_ui_call(
+                    lambda r=res: self.status_label.configure(
+                        text=f"Google Drive backup saved ({r.archive_path.name})"
+                    )
+                )
+            except Exception as exc:
+                self._safe_ui_call(
+                    lambda msg=str(exc): self.status_label.configure(text=f"Cloud backup skipped: {msg}")
+                )
+
+        threading.Thread(target=worker, daemon=True).start()
 
     def _poll_cloud_inbox_once(self) -> None:
         if not self._sync_lock.acquire(blocking=False):
