@@ -2014,6 +2014,69 @@ def test_media_preview_images_videos_and_pdf_thumbnails(tmp_path: Path) -> None:
     assert pdf_thumb is not None and pdf_thumb.size == (92, 108)
 
 
+def test_local_account_signup_auth_and_recovery(tmp_path: Path):
+    from doc_finder.auth import (
+        authenticate_local_account,
+        change_local_password,
+        create_local_account,
+        get_active_account,
+        normalize_login_id,
+        reset_password_with_recovery_key,
+        should_prompt_login_on_launch,
+    )
+    from doc_finder.database import DocumentDatabase
+
+    db = DocumentDatabase(tmp_path / "auth.db")
+    db.upsert_link(
+        url="https://example.com/preexisting",
+        platform="Web",
+        title="Existing Saved Item",
+        author="tester",
+        description="Preexisting link preserved across signup",
+        keywords="existing",
+        content="Preexisting body",
+    )
+
+    assert should_prompt_login_on_launch(db) == (True, False)
+    assert normalize_login_id("  Garv.Desk_01 ") == "garv.desk_01"
+
+    with pytest.raises(ValueError):
+        normalize_login_id("ab")
+    with pytest.raises(ValueError):
+        normalize_login_id("bad/id")
+    with pytest.raises(ValueError):
+        create_local_account(db, "garv_desk", "12345")
+
+    created = create_local_account(db, "Garv_Desk", "pass1234", keep_signed_in=False)
+    assert created.login_id == "garv_desk"
+    assert created.recovery_key.startswith("REC-")
+    assert len(created.recovery_key) == 23
+    assert db.get_stats()[1] == 1  # Preexisting link intact
+    assert should_prompt_login_on_launch(db) == (False, True)
+
+    ok_res = authenticate_local_account(db, "GARV_DESK", "pass1234", keep_signed_in=True)
+    assert ok_res.ok and ok_res.login_id == "garv_desk" and ok_res.credential_version == 1
+    assert ok_res.iterations == 200_000
+    assert should_prompt_login_on_launch(db) == (False, False)
+
+    active = get_active_account(db)
+    assert active is not None and active.login_id == "garv_desk"
+
+    bad_res = authenticate_local_account(db, "garv_desk", "wrongpass")
+    assert not bad_res.ok
+
+    new_ver = change_local_password(db, "garv_desk", "pass1234", "newpass56")
+    assert new_ver == 2
+    assert not authenticate_local_account(db, "garv_desk", "pass1234").ok
+
+    reset = reset_password_with_recovery_key(db, "garv_desk", created.recovery_key, "recovered78")
+    assert reset.credential_version == 3
+    assert reset.recovery_key != created.recovery_key
+    assert authenticate_local_account(db, "garv_desk", "recovered78").ok
+    assert not authenticate_local_account(db, "garv_desk", "newpass56").ok
+
+
+
 
 
 
