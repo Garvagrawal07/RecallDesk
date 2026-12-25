@@ -2076,6 +2076,66 @@ def test_local_account_signup_auth_and_recovery(tmp_path: Path):
     assert not authenticate_local_account(db, "garv_desk", "newpass56").ok
 
 
+def test_bridge_login_requires_token_and_rate_limits(tmp_path: Path):
+    import json
+    import urllib.error
+    import urllib.request
+    from doc_finder.auth import create_local_account
+    from doc_finder.database import DocumentDatabase
+    from doc_finder.share_server import ShareServerManager
+
+    db = DocumentDatabase(tmp_path / "bridge_auth.db")
+    create_local_account(db, "friend01", "secret99")
+    token = db.get_or_create_share_token()
+    srv = ShareServerManager(db, port=0, auth_token=token)
+    assert srv.start()
+    try:
+        base = f"http://127.0.0.1:{srv.port}"
+
+        status_req = urllib.request.Request(
+            f"{base}/api/bridge/status",
+            headers={"X-RecallDesk-Token": token},
+        )
+        with urllib.request.urlopen(status_req, timeout=5) as resp:
+            status_data = json.loads(resp.read().decode("utf-8"))
+        assert status_data["owner_login_id"] == "friend01"
+        assert status_data["credential_version"] == 1
+
+        req_no_tok = urllib.request.Request(
+            f"{base}/api/bridge/login",
+            data=json.dumps({"login_id": "friend01", "password": "secret99"}).encode(),
+            headers={"Content-Type": "application/json"},
+        )
+        with pytest.raises(urllib.error.HTTPError) as exc_info:
+            urllib.request.urlopen(req_no_tok, timeout=5)
+        assert exc_info.value.code == 403
+
+        req_ok = urllib.request.Request(
+            f"{base}/api/bridge/login",
+            data=json.dumps({"login_id": "friend01", "password": "secret99"}).encode(),
+            headers={"Content-Type": "application/json", "X-RecallDesk-Token": token},
+        )
+        with urllib.request.urlopen(req_ok, timeout=5) as resp:
+            login_data = json.loads(resp.read().decode("utf-8"))
+        assert login_data["ok"] is True
+        assert login_data["login_id"] == "friend01"
+        assert login_data["iterations"] == 200_000
+        assert login_data["salt_b64"] and login_data["verifier_b64"]
+
+        for attempt in range(6):
+            r = urllib.request.Request(
+                f"{base}/api/bridge/login",
+                data=json.dumps({"login_id": "friend01", "password": "wrong"}).encode(),
+                headers={"Content-Type": "application/json", "X-RecallDesk-Token": token},
+            )
+            with pytest.raises(urllib.error.HTTPError) as err:
+                urllib.request.urlopen(r, timeout=5)
+            assert err.value.code == (429 if attempt == 5 else 401)
+    finally:
+        srv.stop()
+
+
+
 
 
 
