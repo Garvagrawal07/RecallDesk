@@ -2185,6 +2185,38 @@ def test_feedback_archive_excludes_secrets(tmp_path: Path):
     assert "SECRET_BODY_CONTENT" not in raw
 
 
+def test_bridge_setting_lock_vs_sign_out_and_daemon_gate(tmp_path: Path):
+    from doc_finder.app import should_spawn_bridge_daemon
+    from doc_finder.auth import (
+        authenticate_local_account,
+        create_local_account,
+        lock_local_session,
+        should_prompt_login_on_launch,
+        sign_out_and_stop_sync,
+    )
+    from doc_finder.database import DocumentDatabase
+
+    db = DocumentDatabase(tmp_path / "gate.db")
+    create_local_account(db, "sarah", "pass1234", keep_signed_in=True)
+    assert should_spawn_bridge_daemon(db) is True
+
+    # Lock keeps 24h bridge daemon active while requiring sign-in on next GUI launch
+    lock_local_session(db)
+    assert should_prompt_login_on_launch(db) == (False, True)
+    assert should_spawn_bridge_daemon(db) is True
+
+    # Signing in unlocks both
+    res = authenticate_local_account(db, "sarah", "pass1234", keep_signed_in=True)
+    assert res.ok
+    assert should_prompt_login_on_launch(db) == (False, False)
+
+    # Explicit Sign Out & Stop Sync stops 24h background daemon
+    sign_out_and_stop_sync(db)
+    assert should_prompt_login_on_launch(db) == (False, True)
+    assert should_spawn_bridge_daemon(db) is False
+
+
+
 
 
 

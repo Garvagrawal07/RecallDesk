@@ -19,6 +19,17 @@ from tkinter import Menu, Toplevel, colorchooser, filedialog, font as tkfont, me
 import customtkinter as ctk
 from PIL import Image
 
+from doc_finder.auth import (
+    authenticate_local_account,
+    change_local_password,
+    create_local_account,
+    get_active_account,
+    lock_local_session,
+    regenerate_recovery_key,
+    reset_password_with_recovery_key,
+    should_prompt_login_on_launch,
+    sign_out_and_stop_sync,
+)
 from doc_finder.categorizer import (
     CATEGORY_ACCENTS,
     get_all_categories,
@@ -41,6 +52,11 @@ from doc_finder.design_config import (
     load_design_config,
     reset_design_config,
     save_design_config,
+)
+from doc_finder.feedback import (
+    FEEDBACK_CATEGORIES,
+    build_feedback_text,
+    create_feedback_archive,
 )
 from doc_finder.icon_gen import ICON_ICO_PATH, ICON_PNG_PATH, generate_app_icons
 from doc_finder.link_extractor import extract_link_info
@@ -2110,11 +2126,87 @@ class SettingsDialog(_SafeCTkToplevel):
             text="Settings and Theme",
             font=ctk.CTkFont(family=ff, size=FS_TITLE, weight="bold"),
             text_color=_THEME["text"],
-        ).pack(anchor="w", padx=22, pady=(18, 14))
+        ).pack(anchor="w", padx=22, pady=(18, 8))
+
+        settings_scroll = ctk.CTkScrollableFrame(self._body, fg_color="transparent")
+        settings_scroll.pack(fill="both", expand=True, padx=8, pady=(0, 4))
+
+        # Account & Security card
+        acct = get_active_account(master.db)
+        acct_card = ctk.CTkFrame(settings_scroll, corner_radius=10, fg_color=_THEME["panel"], border_width=1, border_color=_THEME["border"])
+        acct_card.pack(fill="x", padx=14, pady=(0, 12))
+        ctk.CTkLabel(
+            acct_card,
+            text="ACCOUNT & SECURITY",
+            font=ctk.CTkFont(family=ff, size=FS_CAPTION, weight="bold"),
+            text_color=_THEME["muted"],
+        ).pack(anchor="w", padx=16, pady=(12, 4))
+        acct_lbl = (
+            f"Signed in as: {acct.login_id}  (Credential v{acct.credential_version})"
+            if acct
+            else "No local Login ID configured yet"
+        )
+        ctk.CTkLabel(
+            acct_card,
+            text=acct_lbl,
+            font=ctk.CTkFont(family=ff, size=FS_UI, weight="bold"),
+            text_color=_THEME["text"],
+        ).pack(anchor="w", padx=16, pady=(0, 10))
+        acct_btns = ctk.CTkFrame(acct_card, fg_color="transparent")
+        acct_btns.pack(fill="x", padx=16, pady=(0, 14))
+        ctk.CTkButton(
+            acct_btns,
+            text="Change Password…",
+            height=32,
+            corner_radius=8,
+            fg_color=_THEME["surface"],
+            hover_color=_THEME["selected"],
+            border_width=1,
+            border_color=_THEME["border"],
+            text_color=_THEME["text"],
+            font=ctk.CTkFont(family=ff, size=FS_CAPTION, weight="bold"),
+            command=self._open_change_password,
+        ).pack(side="left", padx=(0, 6))
+        ctk.CTkButton(
+            acct_btns,
+            text="New Recovery Key",
+            height=32,
+            corner_radius=8,
+            fg_color="transparent",
+            border_width=1,
+            border_color=_THEME["border"],
+            text_color=_THEME["text"],
+            font=ctk.CTkFont(family=ff, size=FS_CAPTION),
+            command=self._open_regen_recovery_key,
+        ).pack(side="left", padx=(0, 6))
+        ctk.CTkButton(
+            acct_btns,
+            text="Lock App",
+            height=32,
+            corner_radius=8,
+            fg_color="transparent",
+            border_width=1,
+            border_color=_THEME["border"],
+            text_color=_THEME["accent_text"],
+            font=ctk.CTkFont(family=ff, size=FS_CAPTION, weight="bold"),
+            command=self._lock_app_now,
+        ).pack(side="left", padx=(0, 6))
+        ctk.CTkButton(
+            acct_btns,
+            text="Sign Out & Stop Sync",
+            height=32,
+            corner_radius=8,
+            fg_color="transparent",
+            border_width=1,
+            border_color=("#DC2626", "#F87171"),
+            text_color=("#B91C1C", "#F87171"),
+            font=ctk.CTkFont(family=ff, size=FS_CAPTION, weight="bold"),
+            command=self._sign_out_stop_sync,
+        ).pack(side="left")
 
         # Appearance card
-        theme_card = ctk.CTkFrame(self._body, corner_radius=10, fg_color=_THEME["panel"], border_width=1, border_color=_THEME["border"])
-        theme_card.pack(fill="x", padx=22, pady=(0, 14))
+        theme_card = ctk.CTkFrame(settings_scroll, corner_radius=10, fg_color=_THEME["panel"], border_width=1, border_color=_THEME["border"])
+        theme_card.pack(fill="x", padx=14, pady=(0, 12))
         ctk.CTkLabel(
             theme_card,
             text="APPEARANCE",
@@ -2159,8 +2251,8 @@ class SettingsDialog(_SafeCTkToplevel):
         ).pack(fill="x", padx=16, pady=(0, 14))
 
         # Scan Scope card
-        scope_card = ctk.CTkFrame(self._body, corner_radius=10, fg_color=_THEME["panel"], border_width=1, border_color=_THEME["border"])
-        scope_card.pack(fill="x", padx=22, pady=(0, 14))
+        scope_card = ctk.CTkFrame(settings_scroll, corner_radius=10, fg_color=_THEME["panel"], border_width=1, border_color=_THEME["border"])
+        scope_card.pack(fill="x", padx=14, pady=(0, 12))
         ctk.CTkLabel(
             scope_card,
             text="SCAN SCOPE (FOLDERS, DRIVES & COMPUTER)",
@@ -2201,12 +2293,12 @@ class SettingsDialog(_SafeCTkToplevel):
             command=lambda: [master._trigger_sync_async(), self.destroy()],
         ).pack(side="left")
 
-        # Sharing & Integrations card
-        share_card = ctk.CTkFrame(self._body, corner_radius=10, fg_color=_THEME["panel"], border_width=1, border_color=_THEME["border"])
-        share_card.pack(fill="x", padx=22, pady=(0, 10))
+        # Own Cloud Folder & Sharing card
+        share_card = ctk.CTkFrame(settings_scroll, corner_radius=10, fg_color=_THEME["panel"], border_width=1, border_color=_THEME["border"])
+        share_card.pack(fill="x", padx=14, pady=(0, 12))
         ctk.CTkLabel(
             share_card,
-            text="SHARING & CAPTURE",
+            text="OWN CLOUD FOLDER & MOBILE SYNC",
             font=ctk.CTkFont(family=ff, size=FS_CAPTION, weight="bold"),
             text_color=_THEME["muted"],
         ).pack(anchor="w", padx=16, pady=(12, 6))
@@ -2216,21 +2308,22 @@ class SettingsDialog(_SafeCTkToplevel):
             else "Local share server offline"
         )
         bk_dir = resolve_cloud_backup_dir(master.db)
-        bk_txt = f"Google Drive Backup: {bk_dir}" if bk_dir else "Google Drive Backup not configured"
-        ctk.CTkLabel(
+        bk_txt = f"Own Cloud Backup: {bk_dir}" if bk_dir else "Own Cloud Folder not selected (using local-only mode)"
+        self._settings_cloud_lbl = ctk.CTkLabel(
             share_card,
             text=f"{port_txt} · {bk_txt}",
-            wraplength=560,
+            wraplength=540,
             justify="left",
             font=ctk.CTkFont(family=ff, size=FS_UI),
             text_color=_THEME["text"],
-        ).pack(anchor="w", padx=16, pady=(0, 10))
+        )
+        self._settings_cloud_lbl.pack(anchor="w", padx=16, pady=(0, 10))
         share_btns = ctk.CTkFrame(share_card, fg_color="transparent")
         share_btns.pack(anchor="w", padx=16, pady=(0, 14))
         ctk.CTkButton(
             share_btns,
-            text="Open Phone & Google Drive Setup…",
-            height=36,
+            text="Phone & Sync Setup…",
+            height=34,
             corner_radius=10,
             fg_color="transparent",
             border_width=1,
@@ -2238,11 +2331,23 @@ class SettingsDialog(_SafeCTkToplevel):
             text_color=_THEME["text"],
             font=ctk.CTkFont(family=ff, size=FS_UI),
             command=lambda: [self.destroy(), master._open_share_dialog()],
-        ).pack(side="left", padx=(0, 8))
+        ).pack(side="left", padx=(0, 6))
         ctk.CTkButton(
             share_btns,
-            text="Back Up to Drive Now",
-            height=36,
+            text="Choose Cloud Folder…",
+            height=34,
+            corner_radius=10,
+            fg_color="transparent",
+            border_width=1,
+            border_color=_THEME["border"],
+            text_color=_THEME["text"],
+            font=ctk.CTkFont(family=ff, size=FS_UI),
+            command=self._choose_own_cloud_folder,
+        ).pack(side="left", padx=(0, 6))
+        ctk.CTkButton(
+            share_btns,
+            text="Back Up Now",
+            height=34,
             corner_radius=10,
             fg_color=_THEME["primary"],
             hover_color=_THEME["primary_hover"],
@@ -2253,12 +2358,12 @@ class SettingsDialog(_SafeCTkToplevel):
 
         lic = load_and_verify_installed_license(master.db)
         lic_txt = lic.reason
-        lic_row = ctk.CTkFrame(self._body, fg_color="transparent")
-        lic_row.pack(fill="x", padx=22, pady=(2, 0))
+        lic_row = ctk.CTkFrame(settings_scroll, fg_color="transparent")
+        lic_row.pack(fill="x", padx=14, pady=(2, 8))
         ctk.CTkLabel(
             lic_row,
             text=lic_txt,
-            wraplength=440,
+            wraplength=420,
             justify="left",
             font=ctk.CTkFont(family=ff, size=FS_CAPTION),
             text_color=_THEME["muted"],
@@ -2277,6 +2382,53 @@ class SettingsDialog(_SafeCTkToplevel):
             font=ctk.CTkFont(family=ff, size=FS_CAPTION, weight="bold"),
             command=self._open_activation_prompt,
         ).pack(side="right", padx=(8, 0))
+
+    def _choose_own_cloud_folder(self) -> None:
+        initial = str(resolve_cloud_backup_dir(self.master_app.db) or get_default_cloud_backup_dir() or Path.home())
+        chosen = filedialog.askdirectory(
+            parent=self,
+            initialdir=initial,
+            title="Choose Your Google Drive / OneDrive / Cloud Sync Folder",
+        )
+        if not chosen:
+            return
+        self.master_app.db.set_setting("cloud_backup_dir", chosen)
+        self.master_app.db.set_setting("cloud_backup_enabled", "1")
+        if hasattr(self, "_settings_cloud_lbl"):
+            self._settings_cloud_lbl.configure(text=f"Own Cloud Backup Folder set to: {chosen}")
+        self.master_app._show_saved_popup("Own Cloud Folder", Path(chosen).name or chosen)
+
+    def _open_change_password(self) -> None:
+        acct = get_active_account(self.master_app.db)
+        if acct is None:
+            messagebox.showinfo("No Account", "Create a Login ID first.", parent=self)
+            return
+        dlg = ChangePasswordDialog(self.master_app, self.master_app.db, acct.login_id)
+        dlg.grab_set()
+
+    def _open_regen_recovery_key(self) -> None:
+        acct = get_active_account(self.master_app.db)
+        if acct is None:
+            return
+        dlg = ChangePasswordDialog(self.master_app, self.master_app.db, acct.login_id, recovery_only=True)
+        dlg.grab_set()
+
+    def _lock_app_now(self) -> None:
+        lock_local_session(self.master_app.db)
+        self.destroy()
+        self.master_app._re_authenticate_or_exit()
+
+    def _sign_out_stop_sync(self) -> None:
+        if not messagebox.askyesno(
+            "Sign Out & Stop Sync",
+            "Sign out and stop the 24-hour background sync daemon on this PC until you sign back in?",
+            parent=self,
+        ):
+            return
+        sign_out_and_stop_sync(self.master_app.db)
+        self.destroy()
+        self.master_app._allow_background_handover = False
+        self.master_app._on_close()
 
     def _open_activation_prompt(self) -> None:
         db = self.master_app.db
@@ -2962,6 +3114,430 @@ def prompt_for_activation(
     return bool(gate.activated)
 
 
+class AccountGateWindow(ctk.CTk):
+    """Minimal self-signup / sign-in / offline recovery login gate for RecallDesk startup."""
+
+    def __init__(self, db: DocumentDatabase) -> None:
+        super().__init__()
+        self.db = db
+        self.authenticated = False
+        needs_signup, _needs_signin = should_prompt_login_on_launch(db)
+        self._mode = "signup" if needs_signup else "signin"
+        self._pending_recovery_key = ""
+
+        ff = load_design_config(db).font_family
+        self._ff = ff
+        mode = _THEME.get("mode", "Dark")
+        ctk.set_appearance_mode(mode.lower())
+        self.configure(fg_color=_THEME["bg"])
+        self.title("RecallDesk — Workspace Sign In")
+        self.geometry("460x500")
+        self.minsize(430, 460)
+        if ICON_ICO_PATH.exists():
+            self.after(150, lambda: self.iconbitmap(str(ICON_ICO_PATH)))
+        self.protocol("WM_DELETE_WINDOW", self._cancel)
+
+        self._container = ctk.CTkFrame(self, fg_color="transparent")
+        self._container.pack(fill="both", expand=True, padx=26, pady=24)
+        self._render_view()
+
+    def _clear_container(self) -> None:
+        for child in self._container.winfo_children():
+            child.destroy()
+
+    def _render_view(self) -> None:
+        self._clear_container()
+        ff = self._ff
+        acct = get_active_account(self.db)
+
+        if self._pending_recovery_key:
+            ctk.CTkLabel(
+                self._container,
+                text="Save Your Recovery Key",
+                font=ctk.CTkFont(family=ff, size=FS_TITLE, weight="bold"),
+                text_color=_THEME["text"],
+            ).pack(anchor="w")
+            ctk.CTkLabel(
+                self._container,
+                text="Write this down or keep it safe. Because all files stay 100% local (no cloud server), this key is the only way to reset a forgotten password without losing access:",
+                wraplength=400,
+                justify="left",
+                font=ctk.CTkFont(family=ff, size=FS_CAPTION),
+                text_color=_THEME["muted"],
+            ).pack(anchor="w", pady=(6, 12))
+            box = ctk.CTkFrame(self._container, corner_radius=10, fg_color=_THEME["panel"], border_width=1, border_color=_THEME["border"])
+            box.pack(fill="x", pady=(0, 12))
+            ctk.CTkLabel(
+                box,
+                text=self._pending_recovery_key,
+                font=ctk.CTkFont(family="Consolas", size=18, weight="bold"),
+                text_color=_THEME["accent_text"],
+            ).pack(pady=16)
+            ctk.CTkButton(
+                self._container,
+                text="Copy Recovery Key",
+                height=36,
+                corner_radius=8,
+                fg_color=_THEME["surface"],
+                hover_color=_THEME["selected"],
+                border_width=1,
+                border_color=_THEME["border"],
+                text_color=_THEME["text"],
+                font=ctk.CTkFont(family=ff, size=FS_UI),
+                command=lambda: [self.clipboard_clear(), self.clipboard_append(self._pending_recovery_key)],
+            ).pack(fill="x", pady=(0, 10))
+            ctk.CTkButton(
+                self._container,
+                text="I Saved It — Continue to RecallDesk",
+                height=40,
+                corner_radius=10,
+                fg_color=_THEME["primary"],
+                hover_color=_THEME["primary_hover"],
+                text_color="#FFFFFF",
+                font=ctk.CTkFont(family=ff, size=FS_UI, weight="bold"),
+                command=self._finish_success,
+            ).pack(fill="x", pady=(4, 0))
+            return
+
+        heading = {
+            "signup": "Create Local Account",
+            "signin": "Sign In to RecallDesk",
+            "recover": "Reset Forgotten Password",
+        }[self._mode]
+        subtitle = {
+            "signup": "Pick a Login ID & password. Your files stay private on your PC.",
+            "signin": f"Unlock local workspace{f' ({acct.login_id})' if acct else ''}.",
+            "recover": "Enter your Login ID, 16-char Recovery Key, and a new password.",
+        }[self._mode]
+
+        ctk.CTkLabel(
+            self._container,
+            text=heading,
+            font=ctk.CTkFont(family=ff, size=FS_TITLE, weight="bold"),
+            text_color=_THEME["text"],
+        ).pack(anchor="w")
+        ctk.CTkLabel(
+            self._container,
+            text=subtitle,
+            wraplength=400,
+            justify="left",
+            font=ctk.CTkFont(family=ff, size=FS_CAPTION),
+            text_color=_THEME["muted"],
+        ).pack(anchor="w", pady=(4, 14))
+
+        card = ctk.CTkFrame(self._container, corner_radius=12, fg_color=_THEME["panel"], border_width=1, border_color=_THEME["border"])
+        card.pack(fill="x")
+
+        ctk.CTkLabel(card, text="Login ID (3–32 chars)", font=ctk.CTkFont(family=ff, size=FS_CAPTION, weight="bold"), text_color=_THEME["muted"]).pack(anchor="w", padx=16, pady=(14, 2))
+        self.login_entry = ctk.CTkEntry(card, height=36, corner_radius=8, fg_color=_THEME["surface"], border_color=_THEME["border"], text_color=_THEME["text"])
+        self.login_entry.pack(fill="x", padx=16, pady=(0, 8))
+        if acct:
+            self.login_entry.insert(0, acct.login_id)
+
+        if self._mode == "recover":
+            ctk.CTkLabel(card, text="Recovery Key (REC-XXXX-XXXX-XXXX-XXXX)", font=ctk.CTkFont(family=ff, size=FS_CAPTION, weight="bold"), text_color=_THEME["muted"]).pack(anchor="w", padx=16, pady=(4, 2))
+            self.rec_entry = ctk.CTkEntry(card, height=36, corner_radius=8, fg_color=_THEME["surface"], border_color=_THEME["border"], text_color=_THEME["text"])
+            self.rec_entry.pack(fill="x", padx=16, pady=(0, 8))
+
+        pw_label = "New Password (min 6 chars)" if self._mode in ("signup", "recover") else "Password"
+        ctk.CTkLabel(card, text=pw_label, font=ctk.CTkFont(family=ff, size=FS_CAPTION, weight="bold"), text_color=_THEME["muted"]).pack(anchor="w", padx=16, pady=(4, 2))
+        self.pw_entry = ctk.CTkEntry(card, height=36, show="•", corner_radius=8, fg_color=_THEME["surface"], border_color=_THEME["border"], text_color=_THEME["text"])
+        self.pw_entry.pack(fill="x", padx=16, pady=(0, 8))
+
+        if self._mode in ("signup", "recover"):
+            ctk.CTkLabel(card, text="Confirm Password", font=ctk.CTkFont(family=ff, size=FS_CAPTION, weight="bold"), text_color=_THEME["muted"]).pack(anchor="w", padx=16, pady=(4, 2))
+            self.confirm_entry = ctk.CTkEntry(card, height=36, show="•", corner_radius=8, fg_color=_THEME["surface"], border_color=_THEME["border"], text_color=_THEME["text"])
+            self.confirm_entry.pack(fill="x", padx=16, pady=(0, 8))
+
+        if self._mode in ("signup", "signin"):
+            self.keep_var = ctk.BooleanVar(value=True)
+            ctk.CTkCheckBox(
+                card,
+                text="Keep me signed in on this PC",
+                variable=self.keep_var,
+                font=ctk.CTkFont(family=ff, size=FS_CAPTION),
+                text_color=_THEME["text"],
+            ).pack(anchor="w", padx=16, pady=(4, 14))
+        else:
+            ctk.CTkFrame(card, height=10, fg_color="transparent").pack()
+
+        self.auth_err_lbl = ctk.CTkLabel(
+            self._container,
+            text="",
+            wraplength=400,
+            justify="left",
+            font=ctk.CTkFont(family=ff, size=FS_CAPTION, weight="bold"),
+            text_color=("#B91C1C", "#F87171"),
+        )
+        self.auth_err_lbl.pack(anchor="w", pady=(8, 4))
+
+        btns = ctk.CTkFrame(self._container, fg_color="transparent")
+        btns.pack(fill="x", pady=(6, 0))
+        if self._mode == "signin":
+            ctk.CTkButton(
+                btns,
+                text="Forgot / Recover",
+                width=136,
+                height=36,
+                corner_radius=8,
+                fg_color="transparent",
+                border_width=1,
+                border_color=_THEME["border"],
+                text_color=_THEME["text"],
+                font=ctk.CTkFont(family=ff, size=FS_CAPTION),
+                command=lambda: [setattr(self, "_mode", "recover"), self._render_view()],
+            ).pack(side="left")
+        elif self._mode == "recover":
+            ctk.CTkButton(
+                btns,
+                text="Back to Sign In",
+                width=124,
+                height=36,
+                corner_radius=8,
+                fg_color="transparent",
+                border_width=1,
+                border_color=_THEME["border"],
+                text_color=_THEME["text"],
+                font=ctk.CTkFont(family=ff, size=FS_CAPTION),
+                command=lambda: [setattr(self, "_mode", "signin"), self._render_view()],
+            ).pack(side="left")
+
+        cta = {"signup": "Create Account", "signin": "Sign In", "recover": "Reset & Sign In"}[self._mode]
+        ctk.CTkButton(
+            btns,
+            text=cta,
+            height=38,
+            corner_radius=10,
+            fg_color=_THEME["primary"],
+            hover_color=_THEME["primary_hover"],
+            text_color="#FFFFFF",
+            font=ctk.CTkFont(family=ff, size=FS_UI, weight="bold"),
+            command=self._submit,
+        ).pack(side="right")
+
+        self.pw_entry.bind("<Return>", lambda _e: self._submit())
+        self.after(60, lambda: (self.pw_entry if (acct and self._mode == "signin") else self.login_entry).focus_set())
+
+    def _submit(self) -> None:
+        uid = self.login_entry.get().strip()
+        pw = self.pw_entry.get()
+        try:
+            if self._mode == "signup":
+                if pw != self.confirm_entry.get():
+                    raise ValueError("Passwords do not match.")
+                created = create_local_account(self.db, uid, pw, keep_signed_in=bool(self.keep_var.get()))
+                self._pending_recovery_key = created.recovery_key
+                self._render_view()
+                return
+            if self._mode == "recover":
+                if pw != self.confirm_entry.get():
+                    raise ValueError("Passwords do not match.")
+                reset = reset_password_with_recovery_key(self.db, uid, self.rec_entry.get().strip(), pw)
+                self._pending_recovery_key = reset.recovery_key
+                self._render_view()
+                return
+            res = authenticate_local_account(self.db, uid, pw, keep_signed_in=bool(self.keep_var.get()))
+            if not res.ok:
+                raise ValueError(res.reason)
+            self._finish_success()
+        except ValueError as exc:
+            self.auth_err_lbl.configure(text=str(exc))
+
+    def _finish_success(self) -> None:
+        self.authenticated = True
+        self.destroy()
+
+    def _cancel(self) -> None:
+        self.authenticated = False
+        self.destroy()
+
+
+def prompt_for_account_login(db: DocumentDatabase) -> bool:
+    """Display the Login / Create Account gate and return True if user authenticated cleanly."""
+    gate = AccountGateWindow(db)
+    gate.mainloop()
+    return bool(gate.authenticated)
+
+
+class ChangePasswordDialog(ctk.CTkToplevel):
+    """Change current password or regenerate offline Recovery Key inside Settings."""
+
+    def __init__(self, master: RecallDeskApp, db: DocumentDatabase, login_id: str, *, recovery_only: bool = False) -> None:
+        super().__init__(master)
+        self.master_app = master
+        self.db = db
+        self.login_id = login_id
+        self.recovery_only = recovery_only
+        ff = master._font_family
+        self.configure(fg_color=_THEME["bg"])
+        self.title("Recovery Key" if recovery_only else "Change Password")
+        self.geometry("420x310")
+        self.transient(master)
+
+        ctk.CTkLabel(
+            self,
+            text=f"Regenerate Recovery Key ({login_id})" if recovery_only else f"Change Password ({login_id})",
+            font=ctk.CTkFont(family=ff, size=FS_BODY, weight="bold"),
+            text_color=_THEME["text"],
+        ).pack(anchor="w", padx=20, pady=(18, 8))
+
+        ctk.CTkLabel(self, text="Current Password", font=ctk.CTkFont(family=ff, size=FS_CAPTION), text_color=_THEME["muted"]).pack(anchor="w", padx=20)
+        self.cur_entry = ctk.CTkEntry(self, show="•", height=34, fg_color=_THEME["surface"], border_color=_THEME["border"], text_color=_THEME["text"])
+        self.cur_entry.pack(fill="x", padx=20, pady=(2, 8))
+
+        if not recovery_only:
+            ctk.CTkLabel(self, text="New Password (min 6 chars)", font=ctk.CTkFont(family=ff, size=FS_CAPTION), text_color=_THEME["muted"]).pack(anchor="w", padx=20)
+            self.new_entry = ctk.CTkEntry(self, show="•", height=34, fg_color=_THEME["surface"], border_color=_THEME["border"], text_color=_THEME["text"])
+            self.new_entry.pack(fill="x", padx=20, pady=(2, 8))
+
+        self.status_lbl = ctk.CTkLabel(self, text="", wraplength=380, justify="left", font=ctk.CTkFont(family=ff, size=FS_CAPTION, weight="bold"), text_color=_THEME["accent_text"])
+        self.status_lbl.pack(anchor="w", padx=20, pady=(6, 4))
+
+        ctk.CTkButton(
+            self,
+            text="Generate New Key" if recovery_only else "Update Password",
+            height=36,
+            corner_radius=8,
+            fg_color=_THEME["primary"],
+            hover_color=_THEME["primary_hover"],
+            text_color="#FFFFFF",
+            command=self._submit,
+        ).pack(fill="x", padx=20, pady=(8, 12))
+
+    def _submit(self) -> None:
+        cur = self.cur_entry.get()
+        try:
+            if self.recovery_only:
+                key = regenerate_recovery_key(self.db, self.login_id, cur)
+                self.clipboard_clear()
+                self.clipboard_append(key)
+                self.status_lbl.configure(text=f"New Recovery Key (copied):\n{key}")
+            else:
+                new_ver = change_local_password(self.db, self.login_id, cur, self.new_entry.get())
+                self.master_app._show_saved_popup("Password", f"Updated (v{new_ver})")
+                self.destroy()
+        except ValueError as exc:
+            self.status_lbl.configure(text=str(exc), text_color=("#B91C1C", "#F87171"))
+
+
+class FeedbackDialog(ctk.CTkToplevel):
+    """Minimal direct-feedback exporter (Copy Summary, Save Sanitized ZIP, Email Draft)."""
+
+    def __init__(self, master: RecallDeskApp) -> None:
+        super().__init__(master)
+        self.master_app = master
+        ff = master._font_family
+        self.configure(fg_color=_THEME["bg"])
+        self.title("RecallDesk — Send Feedback")
+        self.geometry("540x480")
+        self.minsize(480, 440)
+        self.transient(master)
+        self.grab_set()
+        if ICON_ICO_PATH.exists():
+            self.after(150, lambda: self.iconbitmap(str(ICON_ICO_PATH)))
+
+        ctk.CTkLabel(self, text="Send Direct Feedback", font=ctk.CTkFont(family=ff, size=FS_TITLE, weight="bold"), text_color=_THEME["text"]).pack(anchor="w", padx=22, pady=(18, 4))
+        ctk.CTkLabel(
+            self,
+            text="Saves a sanitized feedback package (no files, links, or passwords) you can share directly via WhatsApp or Email.",
+            wraplength=490,
+            justify="left",
+            font=ctk.CTkFont(family=ff, size=FS_CAPTION),
+            text_color=_THEME["muted"],
+        ).pack(anchor="w", padx=22, pady=(0, 10))
+
+        self.cat_var = ctk.StringVar(value=FEEDBACK_CATEGORIES[0])
+        ctk.CTkOptionMenu(
+            self,
+            values=list(FEEDBACK_CATEGORIES),
+            variable=self.cat_var,
+            height=34,
+            fg_color=_THEME["surface"],
+            button_color=_THEME["border"],
+            text_color=_THEME["text"],
+        ).pack(fill="x", padx=22, pady=(0, 8))
+
+        self.summary_entry = ctk.CTkEntry(
+            self,
+            height=36,
+            placeholder_text="Short summary (e.g., Instagram reel preview suggestion or sync delay)",
+            fg_color=_THEME["surface"],
+            border_color=_THEME["border"],
+            text_color=_THEME["text"],
+        )
+        self.summary_entry.pack(fill="x", padx=22, pady=(0, 8))
+
+        self.details_box = ctk.CTkTextbox(
+            self,
+            height=130,
+            corner_radius=8,
+            fg_color=_THEME["surface"],
+            border_width=1,
+            border_color=_THEME["border"],
+            text_color=_THEME["text"],
+            font=ctk.CTkFont(family=ff, size=FS_UI),
+        )
+        self.details_box.pack(fill="both", expand=True, padx=22, pady=(0, 8))
+
+        self.diag_var = ctk.BooleanVar(value=True)
+        ctk.CTkCheckBox(
+            self,
+            text="Attach sanitized diagnostics (app version, OS, library counts — no secrets)",
+            variable=self.diag_var,
+            font=ctk.CTkFont(family=ff, size=FS_CAPTION),
+            text_color=_THEME["text"],
+        ).pack(anchor="w", padx=22, pady=(0, 8))
+
+        self.status_lbl = ctk.CTkLabel(self, text="", wraplength=490, justify="left", font=ctk.CTkFont(family=ff, size=FS_CAPTION, weight="bold"), text_color=_THEME["accent_text"])
+        self.status_lbl.pack(anchor="w", padx=22, pady=(0, 8))
+
+        row = ctk.CTkFrame(self, fg_color="transparent")
+        row.pack(fill="x", padx=22, pady=(0, 18))
+        ctk.CTkButton(row, text="Save Feedback ZIP", height=36, corner_radius=8, fg_color=_THEME["primary"], hover_color=_THEME["primary_hover"], text_color="#FFFFFF", font=ctk.CTkFont(family=ff, size=FS_UI, weight="bold"), command=self._save_zip).pack(side="left", padx=(0, 8))
+        ctk.CTkButton(row, text="Copy Summary", height=36, corner_radius=8, fg_color=_THEME["surface"], hover_color=_THEME["selected"], border_width=1, border_color=_THEME["border"], text_color=_THEME["text"], command=self._copy_summary).pack(side="left", padx=(0, 8))
+        ctk.CTkButton(row, text="Email Draft", height=36, corner_radius=8, fg_color="transparent", border_width=1, border_color=_THEME["border"], text_color=_THEME["text"], command=self._open_email).pack(side="left")
+
+    def _collect(self) -> tuple[str, str, str, bool]:
+        return (
+            self.cat_var.get(),
+            self.summary_entry.get().strip(),
+            self.details_box.get("1.0", "end").strip(),
+            bool(self.diag_var.get()),
+        )
+
+    def _save_zip(self) -> None:
+        cat, summ, det, diag = self._collect()
+        try:
+            res = create_feedback_archive(self.master_app.db, category=cat, summary=summ, details=det, include_diagnostics=diag)
+            self.clipboard_clear()
+            self.clipboard_append(res.summary_text)
+            if os.name == "nt":
+                os.startfile(str(res.archive_path.parent))  # type: ignore[attr-defined]
+            self.status_lbl.configure(text=f"Saved & summary copied: {res.archive_path.name}")
+        except ValueError as exc:
+            self.status_lbl.configure(text=str(exc), text_color=("#B91C1C", "#F87171"))
+
+    def _copy_summary(self) -> None:
+        cat, summ, det, diag = self._collect()
+        try:
+            txt = build_feedback_text(self.master_app.db, category=cat, summary=summ, details=det, include_diagnostics=diag)
+            self.clipboard_clear()
+            self.clipboard_append(txt)
+            self.status_lbl.configure(text="Feedback summary copied — paste directly into WhatsApp or Email.")
+        except ValueError as exc:
+            self.status_lbl.configure(text=str(exc), text_color=("#B91C1C", "#F87171"))
+
+    def _open_email(self) -> None:
+        cat, summ, det, diag = self._collect()
+        try:
+            txt = build_feedback_text(self.master_app.db, category=cat, summary=summ, details=det, include_diagnostics=diag)
+            mailto = f"mailto:?subject={urllib.parse.quote(f'RecallDesk Feedback: {summ}')}&body={urllib.parse.quote(txt[:1500])}"
+            webbrowser.open(mailto)
+            self.status_lbl.configure(text="Opened default mail composer with sanitized feedback.")
+        except ValueError as exc:
+            self.status_lbl.configure(text=str(exc), text_color=("#B91C1C", "#F87171"))
+
+
 class RecallDeskApp(ctk.CTk):
     """Three-column Knowledge Hub: collapsible left menu, Core table, visual right detail panel."""
 
@@ -3371,6 +3947,19 @@ class RecallDeskApp(ctk.CTk):
             app=self,
         )
         self.import_wa_btn.pack(fill="x", pady=(0, 4))
+
+        self.feedback_nav_btn = _NavRow(
+            bottom_nav,
+            glyph="✎",
+            label="Send feedback",
+            font_family=ff,
+            font_size=t_ui,
+            caption_size=t_cap,
+            corner_radius=r,
+            command=self._open_feedback_dialog,
+            app=self,
+        )
+        self.feedback_nav_btn.pack(fill="x", pady=(0, 4))
 
         self.settings_btn = _NavRow(
             bottom_nav,
@@ -5648,6 +6237,53 @@ class RecallDeskApp(ctk.CTk):
             return
         self._settings_dialog = SettingsDialog(self)
 
+    def _open_feedback_dialog(self) -> None:
+        FeedbackDialog(self)
+
+    def _re_authenticate_or_exit(self) -> None:
+        self.withdraw()
+        acct = get_active_account(self.db)
+        gate = ctk.CTkToplevel(self)
+        gate.title("RecallDesk — Unlock Workspace")
+        gate.geometry("400x260")
+        gate.configure(fg_color=_THEME["bg"])
+        ff = self._font_family
+        unlocked = [False]
+
+        ctk.CTkLabel(
+            gate,
+            text=f"Unlock ({acct.login_id if acct else 'Workspace'})",
+            font=ctk.CTkFont(family=ff, size=FS_TITLE, weight="bold"),
+            text_color=_THEME["text"],
+        ).pack(anchor="w", padx=22, pady=(20, 6))
+        uid_entry = ctk.CTkEntry(gate, height=34, fg_color=_THEME["surface"], border_color=_THEME["border"], text_color=_THEME["text"])
+        uid_entry.pack(fill="x", padx=22, pady=(4, 8))
+        if acct:
+            uid_entry.insert(0, acct.login_id)
+        pw_entry = ctk.CTkEntry(gate, show="•", placeholder_text="Password", height=34, fg_color=_THEME["surface"], border_color=_THEME["border"], text_color=_THEME["text"])
+        pw_entry.pack(fill="x", padx=22, pady=(0, 6))
+        err_lbl = ctk.CTkLabel(gate, text="", font=ctk.CTkFont(family=ff, size=FS_CAPTION, weight="bold"), text_color=("#B91C1C", "#F87171"))
+        err_lbl.pack(anchor="w", padx=22, pady=(0, 6))
+
+        def _try_unlock() -> None:
+            res = authenticate_local_account(self.db, uid_entry.get().strip(), pw_entry.get(), keep_signed_in=True)
+            if not res.ok:
+                err_lbl.configure(text=res.reason)
+                return
+            unlocked[0] = True
+            gate.destroy()
+
+        ctk.CTkButton(gate, text="Unlock RecallDesk", height=36, corner_radius=8, fg_color=_THEME["primary"], hover_color=_THEME["primary_hover"], text_color="#FFFFFF", command=_try_unlock).pack(fill="x", padx=22, pady=(4, 16))
+        pw_entry.bind("<Return>", lambda _e: _try_unlock())
+        gate.after(60, pw_entry.focus_set)
+        self.wait_window(gate)
+        if unlocked[0]:
+            self.deiconify()
+            self.focus_force()
+            return
+        self._allow_background_handover = False
+        self._on_close()
+
     def _open_folders_dialog(self) -> None:
         WatchFoldersDialog(self, self.db, self._trigger_sync_async)
 
@@ -5941,6 +6577,7 @@ class RecallDeskApp(ctk.CTk):
         should_spawn_bg = (
             getattr(self, "_allow_background_handover", False)
             and not self._live_dev
+            and self.db.get_setting("bridge_stopped_by_user", "0") != "1"
             and self.db.get_setting("remote_tunnel_enabled", "1") != "0"
         )
         db_path = self.db.db_path
