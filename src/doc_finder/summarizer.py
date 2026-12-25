@@ -118,6 +118,10 @@ def build_description(path: Path, doc: ExtractedDocument) -> str:
     if not parts:
         if doc.file_type in {"INSTAGRAM", "LINKEDIN", "YOUTUBE", "WEB"}:
             return f"{doc.file_type.title()} link saved — click Edit to add summary or topics."
+        if doc.file_type in {"PNG", "JPG", "JPEG", "WEBP", "BMP", "GIF", "TIF", "TIFF"}:
+            return f"{doc.file_type} image '{clean_stem}' — preview thumbnail available."
+        if doc.file_type in {"MP4", "MOV", "MKV", "AVI", "WEBM", "M4V", "3GP"}:
+            return f"{doc.file_type} video '{clean_stem}' — frame preview & playback available."
         page_note = f" ({doc.page_count} pages)" if doc.page_count else ""
         return f"{doc.file_type} document '{clean_stem}'{page_note} — no extractable text (possibly scanned image)."
 

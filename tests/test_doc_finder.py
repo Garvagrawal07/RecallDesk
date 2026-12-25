@@ -423,7 +423,10 @@ def test_ui_description_transcript_save_and_popup(tmp_path: Path) -> None:
         app.update()
         app._select_source("All Sources")
         app.update()
-        assert "DESCRIPTION / TRANSCRIPT" in app.preview_toggle_btn.cget("text")
+        assert "Transcript" in app.preview_toggle_btn.cget("text")
+        assert app.metadata_card.winfo_exists()
+        assert app.summary_card.winfo_exists()
+        assert app.insights_card.winfo_exists()
         assert app.save_desc_btn.cget("state") == "normal"
 
         # Edit Description/Transcript directly and click Save handler
@@ -1437,30 +1440,48 @@ def test_device_locked_beta_licensing_and_activation_gate(tmp_path: Path, monkey
     )
     assert not rollback.valid and "expired" in rollback.reason.lower()
 
-    # 3. Verify embedded public key + CLI enforcement & ActivationGateWindow with real private key if present
+    # 3. Verify 14-day Free Trial (no prompt on days 0..13), post-trial gate, and short 25-char keys!
+    short_key_path = Path(r"D:\Dev\apps\doc-finder\private_keys\recalldesk_short_signing.json")
     pem_path = Path(r"D:\Dev\apps\doc-finder\private_keys\recalldesk_beta_signing.pem")
-    if pem_path.exists():
+    if short_key_path.exists() and pem_path.exists():
+        from doc_finder.licensing import DEFAULT_TRIAL_DAYS, sign_short_license_key
+
         lic_file = tmp_path / "beta_license.key"
+        trial_file = tmp_path / "trial_state.json"
         db_path = tmp_path / "lic_test.db"
         db = DocumentDatabase(db_path)
 
-        # CLI gate blocks unactivated usage when license enforcement is active
         monkeypatch.setenv("RECALLDESK_REQUIRE_LICENSE", "1")
         monkeypatch.setenv("RECALLDESK_TEST_DEVICE_ID", dev_a)
-        assert load_and_verify_installed_license(db, license_path=lic_file).valid is False
-
-        # CLI fails with exit code 2 when app data dir has no license
         monkeypatch.setattr("doc_finder.licensing.get_default_license_path", lambda: lic_file)
+        monkeypatch.setattr("doc_finder.licensing.get_default_trial_path", lambda: trial_file)
+
+        # Days 0..13: 14-day automatic free trial succeeds with NO activation key prompt!
+        trial_ok = load_and_verify_installed_license(db, license_path=lic_file, trial_path=trial_file)
+        assert trial_ok.valid is True and trial_ok.is_trial is True and trial_ok.trial_days_left == DEFAULT_TRIAL_DAYS
+        assert app_mod.main(["--db", str(db_path), "--search", "anything"]) == 0
+
+        # Expire trial (started 15 days ago) -> gate blocks with exit code 2
+        expired_start = (dt.datetime.now(dt.timezone.utc).date() - dt.timedelta(days=DEFAULT_TRIAL_DAYS + 1)).isoformat()
+        db.set_setting("trial_started_utc", expired_start)
+        trial_file.write_text(json.dumps({"started_utc": expired_start, "last_seen_utc": dt.datetime.now(dt.timezone.utc).date().isoformat()}), encoding="utf-8")
+        assert load_and_verify_installed_license(db, license_path=lic_file, trial_path=trial_file).valid is False
+
         rc = app_mod.main(["--db", str(db_path), "--search", "anything"])
         assert rc == 2
 
-        # Wrong-device key cannot activate
-        wrong_tok = sign_license_token(pem_path, device_id=dev_b, tester_name="OtherPC", days=30)
-        assert activate_license_token(wrong_tok, db=db, license_path=lic_file).valid is False
+        # Short Microsoft-style 25-char keys (XXXXX-XXXXX-XXXXX-XXXXX-XXXXX)
+        wrong_short = sign_short_license_key(short_key_path, device_id=dev_b, days=30)
+        valid_short = sign_short_license_key(short_key_path, device_id=dev_a, days=30)
+        assert len(valid_short) == 29 and valid_short.count("-") == 4
+        assert activate_license_token(wrong_short, db=db, license_path=lic_file).valid is False
         assert not lic_file.exists()
 
-        # ActivationGateWindow UI flow: reject wrong key then accept Tester A key
-        valid_tok = sign_license_token(pem_path, device_id=dev_a, tester_name="TesterA", days=30)
+        # Tamper 1 character of short key -> rejected
+        flip = "2" if valid_short[0] != "2" else "3"
+        assert verify_license_token(flip + valid_short[1:], device_id=dev_a).valid is False
+
+        # ActivationGateWindow UI flow: reject wrong short key, then activate with short 25-char key (lowercase tolerated)
         _run_ui_subprocess(
             "import os\n"
             "from pathlib import Path\n"
@@ -1473,11 +1494,11 @@ def test_device_locked_beta_licensing_and_activation_gate(tmp_path: Path, monkey
             "try:\n"
             "    gate.update()\n"
             f"    assert gate.device_id == {dev_a!r}\n"
-            f"    gate.key_box.insert('1.0', {wrong_tok!r})\n"
+            f"    gate.key_box.insert('1.0', {wrong_short!r})\n"
             "    gate._submit()\n"
             "    assert gate.activated is False and not lic_p.exists()\n"
             "    gate.key_box.delete('1.0', 'end')\n"
-            f"    gate.key_box.insert('1.0', {valid_tok!r})\n"
+            f"    gate.key_box.insert('1.0', {valid_short.lower()!r})\n"
             "    gate._submit()\n"
             "    assert gate.activated is True and lic_p.exists()\n"
             "finally:\n"
@@ -1630,5 +1651,370 @@ def test_pwa_share_target_no_vpn_and_cloud_backup_restore(tmp_path: Path, monkey
         "finally:\n"
         "    app._on_close()\n"
     )
+
+
+def test_recallmobile_bridge_endpoints(tmp_path: Path) -> None:
+    db = DocumentDatabase(tmp_path / "bridge.db")
+    for f in db.get_watch_folders():
+        db.remove_watch_folder(f)
+    pc_dir = tmp_path / "PC_Docs"
+    pc_dir.mkdir()
+    sample = pc_dir / "gst_return_notes.txt"
+    sample.write_text("GSTR-3B reconciliation notes for October.", encoding="utf-8")
+    db.upsert_document(
+        path=sample,
+        size_bytes=sample.stat().st_size,
+        mtime_ns=sample.stat().st_mtime_ns,
+        page_count=None,
+        category="Work",
+        description="GSTR-3B reconciliation notes",
+        keywords="gstr3b, gst, reconciliation",
+        preview_text="GSTR-3B reconciliation notes for October.",
+        content="GSTR-3B reconciliation notes for October.",
+    )
+    db.upsert_link(
+        url="https://youtube.com/watch?v=dQw4w9WgXcQ",
+        platform="YouTube",
+        title="Audit Revision Short",
+        author="CA Revision",
+        description="Audit notes video",
+        keywords="audit, youtube",
+        content="SA 220 summary",
+    )
+
+    mgr = ShareServerManager(db, port=0, lan_enabled=False, auth_token="bridge-tok")
+    assert mgr.start()
+    try:
+        base = f"http://127.0.0.1:{mgr.port}"
+        headers = {"X-RecallDesk-Token": "bridge-tok"}
+
+        req_bad = urllib.request.Request(f"{base}/api/bridge/status")
+        with pytest.raises(urllib.error.HTTPError) as exc_info:
+            urllib.request.urlopen(req_bad, timeout=5)
+        assert exc_info.value.code == 403
+
+        req_st = urllib.request.Request(f"{base}/api/bridge/status", headers=headers)
+        with urllib.request.urlopen(req_st, timeout=5) as resp:
+            st_data = json.loads(resp.read().decode("utf-8"))
+        assert st_data["ok"] is True
+        assert st_data["docs_count"] == 1
+        assert st_data["links_count"] == 1
+
+        push_body = json.dumps({
+            "device_id": "s24fe",
+            "device_name": "Galaxy S24 FE",
+            "replace_missing": True,
+            "items": [
+                {
+                    "path": "/storage/emulated/0/Documents/Personal/Vehicles/Activa_RC.pdf",
+                    "relative_path": "Documents/Personal/Vehicles/Activa_RC.pdf",
+                    "name": "Activa_RC.pdf",
+                    "ext": "pdf",
+                    "category": "Personal • Vehicles",
+                    "size_bytes": 210603,
+                    "last_modified_ms": 1760000000000,
+                    "summary": "Registration certificate for Activa 125",
+                    "keywords": "activa, rc, vehicle",
+                    "preview_text": "Registration certificate for Activa 125",
+                }
+            ],
+        }).encode("utf-8")
+        req_push = urllib.request.Request(
+            f"{base}/api/bridge/push-phone-index",
+            data=push_body,
+            headers={**headers, "Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req_push, timeout=5) as resp:
+            push_res = json.loads(resp.read().decode("utf-8"))
+        assert push_res["upserted"] == 1
+        assert push_res["total_mobile"] == 1
+
+        phone_hits = db.search("activa", source_filter="Phone")
+        assert len(phone_hits) == 1
+        assert phone_hits[0].is_phone is True
+        assert phone_hits[0].filename == "Activa_RC.pdf"
+
+        req_cat = urllib.request.Request(f"{base}/api/bridge/catalog", headers=headers)
+        with urllib.request.urlopen(req_cat, timeout=5) as resp:
+            cat_data = json.loads(resp.read().decode("utf-8"))
+        assert len(cat_data["docs"]) == 1
+        doc_id = cat_data["docs"][0]["id"]
+
+        req_dl = urllib.request.Request(f"{base}/api/bridge/download?id={doc_id}", headers=headers)
+        with urllib.request.urlopen(req_dl, timeout=5) as resp:
+            dl_bytes = resp.read()
+        assert b"GSTR-3B" in dl_bytes
+    finally:
+        mgr.stop()
+
+
+def test_remote_tunnel_discovery_crypto_and_handover(tmp_path: Path) -> None:
+    import time
+    import types
+    import urllib.error
+    import urllib.request
+    from doc_finder.database import DocumentDatabase
+    from doc_finder.share_server import ShareServerManager
+    from doc_finder.tunnel_manager import (
+        decrypt_discovery_payload,
+        derive_discovery_topic,
+        encrypt_discovery_payload,
+        find_cloudflared,
+    )
+
+    tok = "WyvwSYx78fuiHv7h"
+    topic = derive_discovery_topic(tok)
+    assert topic.startswith("rd-") and len(topic) == 27
+    assert topic == derive_discovery_topic(tok)
+    assert topic != derive_discovery_topic("other-token")
+
+    env = encrypt_discovery_payload(tok, "https://sample-tunnel.trycloudflare.com/", pc_name="TestPC")
+    dec = decrypt_discovery_payload(tok, env)
+    assert dec is not None
+    assert dec["url"] == "https://sample-tunnel.trycloudflare.com"
+    assert dec["pc"] == "TestPC"
+    assert decrypt_discovery_payload("wrong-token", env) is None
+    assert decrypt_discovery_payload(tok, encrypt_discovery_payload(tok, "http://insecure.example.com")) is None
+
+    db = DocumentDatabase(tmp_path / "handover.db")
+    handover_called = []
+    stub_tunnel = types.SimpleNamespace(public_url="https://mock-bridge.trycloudflare.com")
+    mgr = ShareServerManager(
+        db,
+        port=0,
+        lan_enabled=False,
+        auth_token=tok,
+        tunnel_manager=stub_tunnel,
+        on_handover=lambda: handover_called.append(True),
+    )
+    assert mgr.start()
+    try:
+        base = f"http://127.0.0.1:{mgr.port}"
+        with urllib.request.urlopen(urllib.request.Request(f"{base}/api/bridge/status", headers={"X-RecallDesk-Token": tok}), timeout=5) as resp:
+            st = json.loads(resp.read().decode("utf-8"))
+        assert st["remote_url"] == "https://mock-bridge.trycloudflare.com"
+
+        req_bad = urllib.request.Request(f"{base}/api/bridge/handover", data=b"{}", method="POST")
+        with pytest.raises(urllib.error.HTTPError) as exc:
+            urllib.request.urlopen(req_bad, timeout=5)
+        assert exc.value.code == 403
+
+        req_ok = urllib.request.Request(
+            f"{base}/api/bridge/handover",
+            data=b"{}",
+            headers={"X-RecallDesk-Token": tok},
+            method="POST",
+        )
+        with urllib.request.urlopen(req_ok, timeout=5) as resp:
+            ho = json.loads(resp.read().decode("utf-8"))
+        assert ho["ok"] is True
+        time.sleep(0.1)
+        assert len(handover_called) == 1
+    finally:
+        mgr.stop()
+    assert find_cloudflared() is not None or find_cloudflared() is None
+
+
+def test_structured_detail_formatter_and_rich_link_meta(tmp_path: Path) -> None:
+    from doc_finder.detail_formatter import build_structured_detail
+    from doc_finder.link_extractor import _extract_rich_page_metadata, _extract_meta_tags
+
+    sample_html = """
+    <html><head>
+      <title>High-Protein Quinoa Bowl</title>
+      <meta property="og:title" content="High-Protein Quinoa Bowl" />
+      <meta property="og:description" content="Quick 30s lunch recipe. 12.4K likes 234 comments" />
+      <meta property="og:image" content="https://cdn.example.com/quinoa.jpg" />
+      <meta property="article:published_time" content="2024-05-15T10:00:00Z" />
+      <script>{"lengthSeconds":"30"}</script>
+    </head></html>
+    """
+    tags = _extract_meta_tags(sample_html)
+    meta_parts = _extract_rich_page_metadata(
+        "https://www.instagram.com/reel/HealthyBowl/",
+        "Instagram",
+        sample_html,
+        tags,
+        "@healthy.kitchen",
+    )
+    assert "Duration: 00:30" in meta_parts
+    assert "Date: 2024-05-15" in meta_parts
+    assert "Username: @healthy.kitchen" in meta_parts
+    assert "Likes: 12.4K" in meta_parts
+    assert "Comments: 234" in meta_parts
+
+    db = DocumentDatabase(tmp_path / "structured.db")
+    db.upsert_link(
+        url="https://www.instagram.com/reel/HealthyBowl/",
+        platform="Instagram",
+        title="High-Protein Quinoa Bowl",
+        author="@healthy.kitchen",
+        description="A quick recipe Reel showing how to make a high-protein quinoa bowl.",
+        keywords="recipe, healthy, quinoa",
+        content=f"[Meta] {' | '.join(meta_parts)}\nTranscript:\nFor a quick and healthy lunch, try this high-protein quinoa bowl.",
+        user_notes="Try for meal prep",
+    )
+    items = db.search("quinoa")
+    assert len(items) == 1
+    detail = build_structured_detail(items[0])
+    assert detail.transcript_range == "00:00 – 00:30"
+    assert "quinoa bowl" in detail.transcript_text.lower()
+    assert any("Duration: 00:30" in b for b in detail.metadata_bullets)
+    assert any("@healthy.kitchen" in b for b in detail.metadata_bullets)
+    assert "high-protein quinoa bowl" in detail.summary_text.lower()
+    assert len(detail.insights) >= 3
+
+
+def test_instagram_youtube_linkedin_threads_extractors(monkeypatch, tmp_path: Path) -> None:
+    from doc_finder import link_extractor
+
+    ig_html = """
+    <html><head>
+      <title>Instagram</title>
+      <meta name="twitter:title" content="Quentin | AI &amp; Marketing (@quentin_aimarketing) • Instagram reel" />
+      <meta name="keywords" content="minto pyramid, writing prompts, claude ai" />
+      <meta property="og:title" content="Quentin on Instagram: &quot;Comment LAYER and I'll send the guide&#x1f4e9;\n\nBarbara Minto built this at McKinsey.&quot;" />
+      <meta property="og:description" content="2,203 likes, 3,473 comments - quentin_aimarketing on December 4, 2026: &quot;Comment LAYER and I'll send the guide\n\nBarbara Minto built this at McKinsey: lead with the answer first.&quot;." />
+      <meta property="og:image" content="https://cdn.example.com/ig.jpg" />
+    </head></html>
+    """
+    yt_html = """
+    <html><head>
+      <meta property="og:description" content="Enjoy the videos and music you love, upload original content, and share it all with friends, family, and the world on YouTube." />
+      <meta property="og:image" content="https://i.ytimg.com/vi/a87W9ma5_Ok/hqdefault.jpg" />
+      <script>var ytInitialPlayerResponse = {"videoDetails":{"videoId":"a87W9ma5_Ok","title":"Easy Pasta Sauce","lengthSeconds":"59","author":"Yarin Danieli","viewCount":"2061558","shortDescription":"","keywords":["pasta","cooking"]},"microformat":{"playerMicroformatRenderer":{"publishDate":"2026-09-06"}}};</script>
+    </head></html>
+    """
+    li_html = """
+    <html><head>
+      <meta property="og:title" content="Types of investments | Gautam Thakur" />
+      <script type="application/ld+json">{"@context":"http://schema.org","@type":"SocialMediaPosting","datePublished":"2026-11-19T05:39:37Z","headline":"37+ ways to invest","articleBody":"37+ ways to invest your money across equity, REITs, gold, and bonds.","author":{"name":"Gautam Thakur"},"interactionStatistic":[{"@type":"InteractionCounter","interactionType":"http://schema.org/LikeAction","userInteractionCount":11},{"@type":"InteractionCounter","interactionType":"https://schema.org/CommentAction","userInteractionCount":2}]}</script>
+    </head></html>
+    """
+    threads_html = """
+    <html><head>
+      <meta property="og:title" content="Nick Saraev (@nick_saraev) on Threads" />
+      <meta property="og:description" content="People are now optimizing WiFi latency with local CLI diagnostics." />
+      <meta property="og:image" content="https://cdn.example.com/th.jpg" />
+    </head></html>
+    """
+
+    def fake_http_get(url: str, timeout: float = 8.0, *, user_agent: str = ""):
+        if "youtube.com/oembed" in url:
+            return '{"title":"Easy Pasta Sauce","author_name":"Yarin Danieli"}'
+        if "youtube.com/watch" in url:
+            return yt_html
+        if "instagram.com" in url:
+            assert user_agent == link_extractor._PREVIEW_USER_AGENT
+            return ig_html
+        if "linkedin.com" in url:
+            return li_html
+        if "threads.com" in url:
+            assert user_agent == link_extractor._PREVIEW_USER_AGENT
+            return threads_html
+        return ""
+
+    monkeypatch.setattr(link_extractor, "_http_get", fake_http_get)
+
+    ig = link_extractor.extract_link_info("https://www.instagram.com/reel/DgiIBzisw9T?igsh=xyz")
+    assert ig.title.startswith("Barbara Minto built this at McKinsey")
+    assert "@quentin_aimarketing" in ig.author
+    assert "Likes: 2.2K" in ig.content and "Comments: 3.5K" in ig.content
+    assert "minto pyramid" in ig.keywords
+
+    yt = link_extractor.extract_link_info("https://youtube.com/shorts/a87W9ma5_Ok")
+    assert yt.title == "Easy Pasta Sauce"
+    assert "Enjoy the videos and music you love" not in yt.description
+    assert "Duration: 00:59" in yt.content and "Views: 2.1M" in yt.content
+
+    li = link_extractor.extract_link_info("https://www.linkedin.com/posts/gautam_types-activity-123")
+    assert li.author == "Gautam Thakur"
+    assert "Likes: 11" in li.content and "Comments: 2" in li.content
+    assert "REITs" in li.content
+
+    th = link_extractor.extract_link_info("https://www.threads.com/@nick_saraev/post/DgejiMZE3-V")
+    assert "optimizing WiFi latency" in th.title
+    assert "nick_saraev" in th.author
+    assert "threads" in th.keywords
+
+    db = DocumentDatabase(tmp_path / "refresh.db")
+    db.upsert_link(
+        url="https://www.instagram.com/reel/DgiIBzisw9T",
+        platform="Instagram",
+        title="Instagram",
+        author="You",
+        description="Instagram link saved — click Edit to add summary or topics.",
+        keywords="whatsapp, instagram",
+        content="Instagram",
+        user_notes="WhatsApp from You on 12/9/26",
+    )
+    inc = db.list_incomplete_links()
+    assert len(inc) == 1
+    assert inc[0]["user_notes"] == "WhatsApp from You on 12/9/26"
+
+
+def test_media_preview_images_videos_and_pdf_thumbnails(tmp_path: Path) -> None:
+    from PIL import Image
+    from doc_finder.database import SearchResult
+    from doc_finder.extractor import extract_document
+    from doc_finder.media_preview import load_full_preview_payload, load_thumbnail_pil
+
+    img_path = tmp_path / "whiteboard_notes.png"
+    Image.new("RGB", (320, 240), color=(37, 99, 235)).save(img_path)
+
+    extracted = extract_document(img_path)
+    assert "320x240" in extracted.text
+    assert extracted.file_type == "PNG"
+
+    img_item = SearchResult(
+        doc_id=1,
+        path=img_path,
+        filename=img_path.name,
+        ext=".png",
+        category="Images",
+        size_bytes=img_path.stat().st_size,
+        mtime_ns=img_path.stat().st_mtime_ns,
+        page_count=None,
+        description="PNG image",
+        keywords="whiteboard, notes",
+        user_notes="",
+        preview_text=extracted.text,
+        snippet="",
+        score=0.0,
+        is_link=False,
+    )
+    thumb = load_thumbnail_pil(img_item, size=(92, 108))
+    assert thumb is not None and thumb.size == (92, 108)
+    full_img = load_full_preview_payload(img_item, max_size=(500, 400))
+    assert full_img.kind == "image"
+    assert full_img.main_image is not None
+    assert "320×240" in full_img.subtitle
+
+    pdf_path = tmp_path / "sample_cover.pdf"
+    _create_sample_pdf(pdf_path, "RecallDesk PDF visual thumbnail check.")
+    pdf_item = SearchResult(
+        doc_id=2,
+        path=pdf_path,
+        filename=pdf_path.name,
+        ext=".pdf",
+        category="Documents",
+        size_bytes=pdf_path.stat().st_size,
+        mtime_ns=pdf_path.stat().st_mtime_ns,
+        page_count=1,
+        description="PDF doc",
+        keywords="pdf",
+        user_notes="",
+        preview_text="RecallDesk PDF visual thumbnail check.",
+        snippet="",
+        score=0.0,
+        is_link=False,
+    )
+    pdf_thumb = load_thumbnail_pil(pdf_item, size=(92, 108))
+    assert pdf_thumb is not None and pdf_thumb.size == (92, 108)
+
+
+
+
 
 

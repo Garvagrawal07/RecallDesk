@@ -25,6 +25,7 @@ import qrcode
 from PIL import Image
 
 from doc_finder.database import DocumentDatabase
+from doc_finder.extractor import extract_document, is_supported_file
 from doc_finder.icon_gen import ICON_PNG_PATH
 from doc_finder.link_extractor import (
     detect_platform,
@@ -33,8 +34,11 @@ from doc_finder.link_extractor import (
     summarize_link_payload,
 )
 from doc_finder.paths import get_default_mobile_notes_dir
+from doc_finder.summarizer import summarize_document
 
 DEFAULT_SHARE_PORT = 8765
+MAX_BRIDGE_CATALOG_BYTES = 16 * 1024 * 1024
+MAX_BRIDGE_UPLOAD_BYTES = 200 * 1024 * 1024
 
 _INVALID_SLUG_RE = re.compile(r"[^A-Za-z0-9_-]+")
 _FALLBACK_PNG_B64 = (
@@ -397,6 +401,69 @@ def save_mobile_note_from_payload(
             )
 
     return dest, clean_title, "Saved as mobile Markdown note"
+
+
+def get_bridge_inbox_dir() -> Path:
+    """Return organized PC destination for files uploaded from RecallMobile."""
+    preferred = Path(r"E:\Personal_Documents\From_Phone")
+    if os.name == "nt" and Path("E:\\").exists():
+        return preferred
+    return Path.home() / "Documents" / "RecallDesk From Phone"
+
+
+def save_uploaded_file_from_bridge(
+    db: DocumentDatabase,
+    *,
+    filename: str,
+    raw_bytes: bytes,
+    category_hint: str = "",
+) -> tuple[Path, str]:
+    """Store an uploaded phone file safely on PC and index its contents in RecallDesk."""
+    clean_name = Path(filename or "phone_file.bin").name
+    clean_name = re.sub(r'[<>:"/\\|?*\x00-\x1f]+', "_", clean_name).strip() or "phone_file.bin"
+    dest_dir = get_bridge_inbox_dir().resolve()
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    if str(dest_dir) not in db.get_watch_folders():
+        db.add_watch_folder(str(dest_dir))
+
+    dest = dest_dir / clean_name
+    stem, suffix = dest.stem, dest.suffix
+    counter = 1
+    while dest.exists():
+        dest = dest_dir / f"{stem} ({counter}){suffix}"
+        counter += 1
+
+    dest.write_bytes(raw_bytes)
+    st = dest.stat()
+    if is_supported_file(dest):
+        ex = extract_document(dest)
+        sm = summarize_document(dest, ex)
+        desc = sm.description
+        kw = sm.keywords
+        prev = sm.preview_text
+        content = ex.text
+        page_count = ex.page_count
+        cat = category_hint.strip() or sm.category
+    else:
+        desc = f"Uploaded from RecallMobile ({dest.suffix.upper().lstrip('.') or 'FILE'}, {st.st_size:,} bytes)."
+        kw = f"phone, upload, {dest.stem}"
+        prev = ""
+        content = ""
+        page_count = None
+        cat = category_hint.strip() or "From Phone"
+
+    db.upsert_document(
+        path=dest,
+        size_bytes=st.st_size,
+        mtime_ns=st.st_mtime_ns,
+        page_count=page_count,
+        category=cat,
+        description=desc,
+        keywords=kw,
+        preview_text=prev,
+        content=content,
+    )
+    return dest, desc
 
 
 def save_shared_payload(
@@ -839,6 +906,8 @@ class ShareServerManager:
         auth_token: str | None = None,
         notes_dir: Path | None = None,
         on_saved: Callable[[str], None] | None = None,
+        tunnel_manager=None,
+        on_handover: Callable[[], None] | None = None,
     ) -> None:
         self.db = db
         self.port = port
@@ -846,6 +915,8 @@ class ShareServerManager:
         self.auth_token = auth_token if auth_token is not None else db.get_or_create_share_token()
         self.notes_dir = notes_dir
         self.on_saved = on_saved
+        self.tunnel_manager = tunnel_manager
+        self.on_handover = on_handover
         self._server: ThreadingHTTPServer | None = None
         self._thread: threading.Thread | None = None
 
@@ -1030,6 +1101,62 @@ class ShareServerManager:
                     self._send_json(200, {"ok": True, "items": items_out})
                     return
 
+                if path == "/api/bridge/status":
+                    doc_cnt, link_cnt, _cats = db.get_stats()
+                    phone_cnt = db.get_mobile_item_count()
+                    remote_url = (
+                        str(getattr(server_ref.tunnel_manager, "public_url", "") or "")
+                        if server_ref.tunnel_manager is not None
+                        else ""
+                    )
+                    self._send_json(200, {
+                        "ok": True,
+                        "pc_name": socket.gethostname(),
+                        "lan_ip": get_lan_ip(),
+                        "port": server_ref.port,
+                        "remote_url": remote_url,
+                        "docs_count": doc_cnt,
+                        "links_count": link_cnt,
+                        "phone_count": phone_cnt,
+                        "server_time": time.time(),
+                    })
+                    return
+
+                if path == "/api/bridge/catalog":
+                    try:
+                        since = float(params.get("since", ["0"])[0] or 0.0)
+                    except ValueError:
+                        since = 0.0
+                    catalog = db.export_bridge_catalog(since=since)
+                    self._send_json(200, {"ok": True, **catalog})
+                    return
+
+                if path == "/api/bridge/download":
+                    raw_id = params.get("id", [""])[0]
+                    try:
+                        doc_id = int(raw_id)
+                    except ValueError:
+                        self._send_json(400, {"ok": False, "message": "Invalid document id."})
+                        return
+                    row = db.get_document_row(doc_id)
+                    if not row:
+                        self._send_json(404, {"ok": False, "message": "Document not found in RecallDesk index."})
+                        return
+                    file_path = Path(row["path"])
+                    if not file_path.is_file():
+                        self._send_json(404, {"ok": False, "message": "File missing on PC disk."})
+                        return
+                    data = file_path.read_bytes()
+                    safe_fname = urllib.parse.quote(file_path.name)
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/octet-stream")
+                    self.send_header("Content-Disposition", f"attachment; filename*=UTF-8''{safe_fname}")
+                    self.send_header("Content-Length", str(len(data)))
+                    self._send_cors()
+                    self.end_headers()
+                    self.wfile.write(data)
+                    return
+
                 host_hdr = (
                     self.headers.get("X-Forwarded-Host")
                     or self.headers.get("Host")
@@ -1099,16 +1226,118 @@ class ShareServerManager:
                 )
 
             def do_POST(self):  # noqa: N802
+                parsed_post = urllib.parse.urlsplit(self.path)
+                post_path = parsed_post.path
+                post_params = urllib.parse.parse_qs(parsed_post.query)
                 try:
                     raw_len = int(self.headers.get("Content-Length", "0") or 0)
                 except ValueError:
                     raw_len = 0
+
+                header_token = self.headers.get("X-RecallDesk-Token", "")
+                query_token = post_params.get("token", [""])[0]
+                cookie_token = _extract_request_token(self, post_path, post_params)
+
+                if post_path == "/api/bridge/handover":
+                    client_ip = str(self.client_address[0] if self.client_address else "")
+                    if client_ip not in ("127.0.0.1", "::1", "::ffff:127.0.0.1"):
+                        self._send_json(403, {"ok": False, "message": "Handover is local-only."})
+                        return
+                    if not is_authorized(header_token or query_token or cookie_token):
+                        self._send_json(403, {"ok": False, "message": "Unauthorized handover request."})
+                        return
+                    self._send_json(200, {"ok": True, "message": "Handing over port to RecallDesk GUI."})
+                    if server_ref.on_handover is not None:
+                        threading.Thread(target=server_ref.on_handover, daemon=True).start()
+                    return
+
+                if post_path == "/api/bridge/upload":
+                    if not is_authorized(header_token or query_token or cookie_token):
+                        self._send_json(403, {"ok": False, "message": "Unauthorized: invalid RecallDesk token."})
+                        return
+                    if raw_len <= 0 or raw_len > MAX_BRIDGE_UPLOAD_BYTES:
+                        self._send_json(413, {"ok": False, "message": "Upload size invalid or exceeds 200 MB limit."})
+                        return
+                    raw_file_bytes = self.rfile.read(raw_len)
+                    raw_fname = urllib.parse.unquote(self.headers.get("X-Filename") or post_params.get("filename", ["phone_file.bin"])[0])
+                    cat_hint = urllib.parse.unquote(self.headers.get("X-Category") or post_params.get("category", [""])[0])
+                    try:
+                        saved_path, desc = save_uploaded_file_from_bridge(
+                            db,
+                            filename=raw_fname,
+                            raw_bytes=raw_file_bytes,
+                            category_hint=cat_hint,
+                        )
+                        if on_saved:
+                            on_saved(f"Phone file: {saved_path.name}")
+                        self._send_json(200, {
+                            "ok": True,
+                            "path": str(saved_path),
+                            "filename": saved_path.name,
+                            "description": desc,
+                            "message": f"Uploaded to PC: {saved_path}",
+                        })
+                    except Exception as exc:
+                        self._send_json(400, {"ok": False, "message": str(exc)})
+                    return
+
+                if post_path == "/api/bridge/push-phone-index":
+                    if raw_len <= 0 or raw_len > MAX_BRIDGE_CATALOG_BYTES:
+                        self._send_json(413, {"ok": False, "message": "Payload empty or exceeds 16 MB."})
+                        return
+                    raw_json = self.rfile.read(raw_len).decode("utf-8", errors="ignore")
+                    try:
+                        payload = json.loads(raw_json or "{}")
+                    except json.JSONDecodeError:
+                        self._send_json(400, {"ok": False, "message": "Invalid JSON payload."})
+                        return
+                    body_tok = str(payload.get("token") or header_token or query_token or cookie_token or "")
+                    if not is_authorized(body_tok):
+                        self._send_json(403, {"ok": False, "message": "Unauthorized: invalid RecallDesk token."})
+                        return
+                    dev_id = str(payload.get("device_id") or "android-phone")
+                    dev_name = str(payload.get("device_name") or "Galaxy S24 FE")
+                    replace_missing = bool(payload.get("replace_missing", False))
+                    items = payload.get("items") or []
+                    if not isinstance(items, list):
+                        self._send_json(400, {"ok": False, "message": "items must be a list."})
+                        return
+                    stats = db.upsert_mobile_catalog(dev_id, dev_name, items, replace_missing=replace_missing)
+                    if on_saved:
+                        on_saved(f"Synced {stats['upserted']} items from {dev_name}")
+                    self._send_json(200, {"ok": True, **stats})
+                    return
+
+                if post_path == "/api/bridge/sync-links":
+                    raw_json = self.rfile.read(max(0, min(raw_len, 2_000_000))).decode("utf-8", errors="ignore")
+                    try:
+                        payload = json.loads(raw_json or "{}")
+                    except json.JSONDecodeError:
+                        payload = {}
+                    body_tok = str(payload.get("token") or header_token or query_token or cookie_token or "")
+                    if not is_authorized(body_tok):
+                        self._send_json(403, {"ok": False, "message": "Unauthorized: invalid RecallDesk token."})
+                        return
+                    saved_cnt = 0
+                    for lnk in payload.get("links") or []:
+                        raw_u = str(lnk.get("url") or lnk.get("text") or "").strip()
+                        note = str(lnk.get("note") or lnk.get("user_notes") or "").strip()
+                        title = str(lnk.get("title") or "").strip()
+                        if raw_u:
+                            try:
+                                save_shared_payload(db, raw_url_or_text=raw_u, note=note, browser_title=title, notes_dir=notes_dir)
+                                saved_cnt += 1
+                            except Exception:
+                                pass
+                    if saved_cnt and on_saved:
+                        on_saved(f"Synced {saved_cnt} phone link(s)")
+                    cat = db.export_bridge_catalog(limit_docs=0, limit_links=1500)
+                    self._send_json(200, {"ok": True, "imported": saved_cnt, "links": cat["links"]})
+                    return
+
                 length = max(0, min(raw_len, 250_000))
                 raw_body = self.rfile.read(length).decode("utf-8", errors="ignore")
                 ctype = (self.headers.get("Content-Type") or "").lower()
-                header_token = self.headers.get("X-RecallDesk-Token", "")
-                query_token = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query).get("token", [""])[0]
-                cookie_token = _extract_request_token(self, urllib.parse.urlsplit(self.path).path, {})
 
                 if "application/json" in ctype:
                     try:
@@ -1174,7 +1403,7 @@ class ShareServerManager:
         for candidate_port in range(self.port, self.port + 5):
             try:
                 self._server = ThreadingHTTPServer((bind_host, candidate_port), Handler)
-                self.port = candidate_port
+                self.port = int(self._server.server_port)
                 break
             except OSError:
                 self._server = None

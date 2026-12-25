@@ -31,7 +31,8 @@ from doc_finder.cloud_backup import (
     should_run_auto_backup,
 )
 from doc_finder.dashboard_view import ExecutiveDashboardCanvas
-from doc_finder.database import DocumentDatabase, SearchResult
+from doc_finder.database import DEFAULT_DB_PATH, DocumentDatabase, SearchResult
+from doc_finder.detail_formatter import build_structured_detail
 from doc_finder.design_config import (
     DESIGN_SETTING_KEY,
     THEME_PRESETS,
@@ -42,6 +43,8 @@ from doc_finder.design_config import (
     save_design_config,
 )
 from doc_finder.icon_gen import ICON_ICO_PATH, ICON_PNG_PATH, generate_app_icons
+from doc_finder.link_extractor import extract_link_info
+from doc_finder.media_preview import load_full_preview_payload, load_thumbnail_pil
 from doc_finder.licensing import (
     activate_license_token,
     get_device_id,
@@ -80,6 +83,7 @@ from doc_finder.share_server import (
     save_link_from_payload,
 )
 from doc_finder.table_widget import RecallTable
+from doc_finder.tunnel_manager import TunnelManager
 from doc_finder.whatsapp_importer import import_whatsapp_chat
 
 
@@ -1338,7 +1342,18 @@ class ShareSetupDialog(_SafeCTkToplevel):
             progress_color=_THEME["primary"],
             variable=self.lan_var,
             command=self._toggle_lan,
-        ).pack(anchor="w", padx=12, pady=(4, 6))
+        ).pack(anchor="w", padx=12, pady=(4, 4))
+
+        self.remote_var = ctk.BooleanVar(value=(db.get_setting("remote_tunnel_enabled", "1") != "0"))
+        ctk.CTkSwitch(
+            mob_card,
+            text="24h Anywhere Sync (Cloudflare HTTPS — works on 5G/other Wi-Fi without VPN)",
+            font=ctk.CTkFont(family=ff, size=FS_UI),
+            text_color=_THEME["text"],
+            progress_color=_THEME["primary"],
+            variable=self.remote_var,
+            command=self._toggle_remote_tunnel,
+        ).pack(anchor="w", padx=12, pady=(0, 6))
 
         mode_row = ctk.CTkFrame(mob_card, fg_color="transparent")
         mode_row.pack(fill="x", padx=12, pady=(0, 8))
@@ -1348,15 +1363,18 @@ class ShareSetupDialog(_SafeCTkToplevel):
             font=ctk.CTkFont(family=ff, size=FS_CAPTION, weight="bold"),
             text_color=_THEME["muted"],
         ).pack(side="left", padx=(0, 8))
-        default_mode = (
-            "Tailscale HTTPS"
-            if (self._tailscale.https_url and self._tailscale.serve_active)
-            else "Wi-Fi (No VPN)"
-        )
+        tm = getattr(self.master_app, "tunnel_manager", None)
+        remote_url_now = (getattr(tm, "public_url", "") or db.get_setting("remote_tunnel_url", "")).strip()
+        if remote_url_now and self.remote_var.get():
+            default_mode = "Anywhere HTTPS"
+        elif self._tailscale.https_url and self._tailscale.serve_active:
+            default_mode = "Tailscale HTTPS"
+        else:
+            default_mode = "Wi-Fi (No VPN)"
         self.qr_mode_var = ctk.StringVar(value=default_mode)
         self.qr_mode_seg = ctk.CTkSegmentedButton(
             mode_row,
-            values=["Wi-Fi (No VPN)", "Tailscale HTTPS"],
+            values=["Anywhere HTTPS", "Wi-Fi (No VPN)", "Tailscale HTTPS"],
             variable=self.qr_mode_var,
             font=ctk.CTkFont(family=ff, size=FS_CAPTION, weight="bold"),
             selected_color=_THEME["primary"],
@@ -1726,17 +1744,33 @@ class ShareSetupDialog(_SafeCTkToplevel):
         effective_port = self.port or DEFAULT_SHARE_PORT
         if rescan_tailscale:
             self._tailscale = get_tailscale_status(effective_port, self.token)
-            if self._tailscale.https_url and self._tailscale.serve_active:
-                self.qr_mode_var.set("Tailscale HTTPS")
         ts = self._tailscale
         lan_ip = get_lan_ip()
         lan_host = get_lan_hostname()
-        lan_url = f"http://{lan_ip}:{effective_port}/?{self._tok_q}"
+        lan_base = f"http://{lan_ip}:{effective_port}"
+        lan_url = f"{lan_base}/?{self._tok_q}"
         lan_mdns_url = f"http://{lan_host}:{effective_port}/?{self._tok_q}"
-        lan_ep = f"http://{lan_ip}:{effective_port}/save"
+        lan_ep = f"{lan_base}/save"
 
-        use_ts = self.qr_mode_var.get() == "Tailscale HTTPS" and bool(ts.https_url)
-        if use_ts:
+        tm = getattr(self.master_app, "tunnel_manager", None)
+        remote_base = (
+            (getattr(tm, "public_url", "") or self.db.get_setting("remote_tunnel_url", "")).strip().rstrip("/")
+        )
+        if remote_base:
+            pair_q = urllib.parse.urlencode({"token": self.token, "lan": lan_base, "remote": remote_base})
+            remote_pair_url = f"{remote_base}/?{pair_q}"
+            remote_ep = f"{remote_base}/save"
+        else:
+            remote_pair_url = lan_url
+            remote_ep = lan_ep
+
+        selected_mode = self.qr_mode_var.get()
+        use_anywhere = selected_mode == "Anywhere HTTPS" and bool(remote_base) and self.remote_var.get()
+        use_ts = selected_mode == "Tailscale HTTPS" and bool(ts.https_url)
+        if use_anywhere:
+            self._active_url = remote_pair_url
+            self._active_save_ep = remote_ep
+        elif use_ts:
             self._active_url = ts.https_url
             self._active_save_ep = f"https://{ts.dns_name}/save"
         else:
@@ -1749,10 +1783,16 @@ class ShareSetupDialog(_SafeCTkToplevel):
         else:
             self.fw_action_btn.configure(text="Allow Wi-Fi Port", text_color=("#B45309", "#FCD34D"))
 
-        if use_ts:
+        if use_anywhere:
+            self.ts_status_lbl.configure(
+                text=f"24h Anywhere HTTPS Active (No VPN): {remote_base}",
+                text_color=("#15803D", "#4ADE80"),
+            )
+            self.ts_action_btn.configure(text="Anywhere ON ✓")
+        elif use_ts:
             if not ts.installed:
                 self.ts_status_lbl.configure(
-                    text="Optional Tailscale HTTPS: Not installed (Home Wi-Fi & Google Drive already work with no VPN).",
+                    text="Optional Tailscale HTTPS: Not installed (Anywhere HTTPS & Home Wi-Fi work with no VPN).",
                     text_color=_THEME["muted"],
                 )
                 self.ts_action_btn.configure(text="Get Tailscale")
@@ -1775,16 +1815,21 @@ class ShareSetupDialog(_SafeCTkToplevel):
                 )
                 self.ts_action_btn.configure(text="HTTPS Active ✓")
         else:
-            fw_note = "Firewall open" if fw_ok else "Click 'Allow Wi-Fi Port' once if phone cannot connect"
+            fw_note = "Firewall open" if fw_ok else "Click 'Allow Wi-Fi Port' once for direct home Wi-Fi"
+            remote_note = f" · Remote HTTPS: {remote_base}" if remote_base else ""
             self.ts_status_lbl.configure(
-                text=f"No-VPN Home Wi-Fi Mode ({fw_note}) · mDNS: {lan_mdns_url}",
-                text_color=("#15803D", "#4ADE80") if fw_ok else ("#B45309", "#FCD34D"),
+                text=f"Home Wi-Fi ({fw_note}){remote_note} · mDNS: {lan_mdns_url}",
+                text_color=("#15803D", "#4ADE80") if (fw_ok or remote_base) else ("#B45309", "#FCD34D"),
             )
             self.ts_action_btn.configure(
-                text="HTTPS Active ✓" if (ts.running and ts.serve_active) else "Optional VPN"
+                text="Anywhere ON ✓" if remote_base else "Optional VPN"
             )
 
-        mode_hint = "Tailscale HTTPS" if use_ts else "Home Wi-Fi (No VPN)"
+        mode_hint = (
+            "Anywhere HTTPS (No VPN)"
+            if use_anywhere
+            else ("Tailscale HTTPS" if use_ts else "Home Wi-Fi (No VPN)")
+        )
         self.mobile_url_lbl.configure(
             text=f"Phone URL ({mode_hint}): {self._active_url}\nSave API (Shortcuts): {self._active_save_ep}"
         )
@@ -1792,6 +1837,19 @@ class ShareSetupDialog(_SafeCTkToplevel):
         self._qr_ctk_img = ctk.CTkImage(light_image=qr_pil, dark_image=qr_pil, size=(152, 152))
         self.qr_label.configure(image=self._qr_ctk_img)
         self._refresh_lan_badge()
+
+    def _toggle_remote_tunnel(self) -> None:
+        enabled = bool(self.remote_var.get())
+        self.db.set_setting("remote_tunnel_enabled", "1" if enabled else "0")
+        self.master_app.set_remote_tunnel_enabled(enabled)
+        if enabled:
+            self.qr_mode_var.set("Anywhere HTTPS")
+        self._refresh_share_endpoints()
+        self.feedback.configure(
+            text="24h Anywhere HTTPS tunnel starting (no VPN required)..."
+            if enabled
+            else "Remote HTTPS tunnel paused (Home Wi-Fi still works)."
+        )
 
     def _handle_firewall_action(self) -> None:
         effective_port = self.port or DEFAULT_SHARE_PORT
@@ -1822,7 +1880,15 @@ class ShareSetupDialog(_SafeCTkToplevel):
     def _refresh_lan_badge(self) -> None:
         ts = self._tailscale
         enabled = bool(self.lan_var.get())
-        if ts.running and ts.serve_active:
+        tm = getattr(self.master_app, "tunnel_manager", None)
+        remote_live = bool(getattr(tm, "public_url", "")) and bool(self.remote_var.get())
+        if remote_live:
+            self.lan_status_pill.configure(
+                text="● 24h Anywhere HTTPS ON",
+                fg_color=("#DCFCE7", "#14532D"),
+                text_color=("#15803D", "#4ADE80"),
+            )
+        elif ts.running and ts.serve_active:
             self.lan_status_pill.configure(
                 text="● Tailscale HTTPS ON",
                 fg_color=("#DCFCE7", "#14532D"),
@@ -2186,14 +2252,40 @@ class SettingsDialog(_SafeCTkToplevel):
         ).pack(side="left")
 
         lic = load_and_verify_installed_license(master.db)
-        lic_txt = lic.reason if lic.valid else f"Device ID: {lic.device_id} (Developer Mode)"
+        lic_txt = lic.reason
+        lic_row = ctk.CTkFrame(self._body, fg_color="transparent")
+        lic_row.pack(fill="x", padx=22, pady=(2, 0))
         ctk.CTkLabel(
-            self._body,
+            lic_row,
             text=lic_txt,
+            wraplength=440,
+            justify="left",
             font=ctk.CTkFont(family=ff, size=FS_CAPTION),
             text_color=_THEME["muted"],
             anchor="w",
-        ).pack(anchor="w", padx=22, pady=(2, 0))
+        ).pack(side="left", fill="x", expand=True)
+        ctk.CTkButton(
+            lic_row,
+            text="Activate Key…",
+            width=112,
+            height=28,
+            corner_radius=8,
+            fg_color="transparent",
+            border_width=1,
+            border_color=_THEME["border"],
+            text_color=_THEME["accent_text"],
+            font=ctk.CTkFont(family=ff, size=FS_CAPTION, weight="bold"),
+            command=self._open_activation_prompt,
+        ).pack(side="right", padx=(8, 0))
+
+    def _open_activation_prompt(self) -> None:
+        db = self.master_app.db
+        self.destroy()
+        gate = ActivationGateWindow(db, initial_message="Enter your 25-character Product Key (XXXXX-XXXXX-XXXXX-XXXXX-XXXXX):")
+        gate.grab_set()
+        self.master_app.wait_window(gate)
+        if gate.activated:
+            self.master_app._show_saved_popup("License", "RecallDesk Activated")
 
     def refresh_theme(self, old_theme: dict[str, Any] | None = None) -> None:
         if not self.winfo_exists():
@@ -2746,14 +2838,14 @@ class ActivationGateWindow(ctk.CTk):
 
         ctk.CTkLabel(
             self,
-            text="RecallDesk Beta — Device Activation",
+            text="RecallDesk — Product Activation",
             font=ctk.CTkFont(family=ff, size=FS_TITLE, weight="bold"),
             text_color=_THEME["text"],
         ).pack(anchor="w", padx=24, pady=(20, 4))
         ctk.CTkLabel(
             self,
-            text="This private beta build is locked to one Windows PC and valid for 30 days. "
-            "Share your Device ID below to receive a personal Activation Key.",
+            text="Your 14-day free trial has ended. Share your Device ID below to receive a personal "
+            "25-character Product Key (XXXXX-XXXXX-XXXXX-XXXXX-XXXXX) locked to this Windows PC.",
             wraplength=528,
             justify="left",
             font=ctk.CTkFont(family=ff, size=FS_CAPTION),
@@ -2802,20 +2894,20 @@ class ActivationGateWindow(ctk.CTk):
         key_card.pack(fill="x", padx=24, pady=(0, 10))
         ctk.CTkLabel(
             key_card,
-            text="2. PASTE YOUR ACTIVATION KEY",
+            text="2. ENTER YOUR 25-CHAR PRODUCT KEY (XXXXX-XXXXX-XXXXX-XXXXX-XXXXX)",
             font=ctk.CTkFont(family=ff, size=FS_CAPTION, weight="bold"),
             text_color=_THEME["accent_text"],
         ).pack(anchor="w", padx=14, pady=(12, 6))
         self.key_box = ctk.CTkTextbox(
             key_card,
-            height=88,
+            height=64,
             wrap="word",
             corner_radius=8,
             fg_color=_THEME["surface"],
             border_width=1,
             border_color=_THEME["border"],
             text_color=_THEME["text"],
-            font=ctk.CTkFont(family="Consolas", size=FS_CAPTION),
+            font=ctk.CTkFont(family="Consolas", size=FS_UI, weight="bold"),
         )
         self.key_box.pack(fill="x", padx=14, pady=(0, 12))
 
@@ -2889,6 +2981,7 @@ class RecallDeskApp(ctk.CTk):
         ("✎", "Needs a note", "Needs a note"),
         ("📄", "Documents", "Documents"),
         ("🔗", "Saved links", "Reels & Links"),
+        ("📱", "Phone files", "Phone"),
     ]
     _SOURCE_NAV: list[tuple[str, str, str]] = [
         ("▶", "YouTube", "YouTube"),
@@ -2897,10 +2990,17 @@ class RecallDeskApp(ctk.CTk):
         ("💬", "WhatsApp", "WhatsApp"),
     ]
 
-    def __init__(self, db: DocumentDatabase, *, share_port: int = DEFAULT_SHARE_PORT) -> None:
+    def __init__(
+        self,
+        db: DocumentDatabase,
+        *,
+        share_port: int = DEFAULT_SHARE_PORT,
+        allow_background_handover: bool = False,
+    ) -> None:
         _set_windows_app_id()
         super().__init__()
         self.db = db
+        self._allow_background_handover = allow_background_handover
         self._live_dev = os.environ.get("RECALLDESK_LIVE_DEV") == "1"
         self._dev_signal_path = Path(os.environ["RECALLDESK_DEV_SIGNAL"]) if os.environ.get("RECALLDESK_DEV_SIGNAL") else None
         self._dev_state_path = Path(os.environ["RECALLDESK_DEV_STATE"]) if os.environ.get("RECALLDESK_DEV_STATE") else None
@@ -2998,6 +3098,7 @@ class RecallDeskApp(ctk.CTk):
 
         self._share_token = self.db.get_or_create_share_token()
         lan_enabled = self.db.get_setting("lan_sharing_enabled", "1") != "0"
+        self.tunnel_manager: TunnelManager | None = None
         self.share_server = ShareServerManager(
             self.db,
             port=self.share_port,
@@ -3007,6 +3108,15 @@ class RecallDeskApp(ctk.CTk):
         )
         self._share_running = self.share_server.start()
         self.share_port = self.share_server.port
+        remote_default = "1" if self.db.db_path == DEFAULT_DB_PATH else "0"
+        if (
+            self._share_running
+            and self.share_port != 0
+            and not self._live_dev
+            and (self._allow_background_handover or self.db.db_path == DEFAULT_DB_PATH)
+            and self.db.get_setting("remote_tunnel_enabled", remote_default) != "0"
+        ):
+            self.set_remote_tunnel_enabled(True)
 
         self._highlight_nav("Dashboard")
         self._refresh_categories()
@@ -3678,23 +3788,6 @@ class RecallDeskApp(ctk.CTk):
 
         t_sub = cfg.subhead_size
         t_trans = cfg.transcript_size
-        # Thumbnail hero banner
-        self.thumb_card = ctk.CTkFrame(
-            self.inspector,
-            height=128,
-            corner_radius=r,
-            fg_color="#A2226A",
-        )
-        if cfg.show_thumbnail:
-            self.thumb_card.pack(fill="x", padx=16, pady=(12, 12))
-        self.thumb_card.pack_propagate(False)
-        self.thumb_label = ctk.CTkLabel(
-            self.thumb_card,
-            text="Select an item",
-            font=ctk.CTkFont(family=ff, size=t_ui, weight="bold"),
-            text_color="#FFFFFF",
-        )
-        self.thumb_label.place(relx=0.5, rely=0.5, anchor="center")
 
         # Title + Source/Date metadata
         self.detail_title = ctk.CTkLabel(
@@ -3706,7 +3799,7 @@ class RecallDeskApp(ctk.CTk):
             wraplength=256,
             justify="left",
         )
-        self.detail_title.pack(fill="x", padx=16, pady=(12 if not cfg.show_thumbnail else 0, 4))
+        self.detail_title.pack(fill="x", padx=16, pady=(12, 4))
 
         self.detail_meta = ctk.CTkLabel(
             self.inspector,
@@ -3717,11 +3810,11 @@ class RecallDeskApp(ctk.CTk):
             wraplength=256,
             justify="left",
         )
-        self.detail_meta.pack(fill="x", padx=16, pady=(0, 12))
+        self.detail_meta.pack(fill="x", padx=16, pady=(0, 10))
 
         # Action row: [Open post / Open file] [Copy link / path] [⋯]
         actions = ctk.CTkFrame(self.inspector, fg_color="transparent")
-        actions.pack(fill="x", padx=16, pady=(0, 16))
+        actions.pack(fill="x", padx=16, pady=(0, 12))
 
         self.more_btn = ctk.CTkButton(
             actions,
@@ -3758,7 +3851,7 @@ class RecallDeskApp(ctk.CTk):
         self.copy_btn = ctk.CTkButton(
             actions,
             text="Copy link",
-            width=84,
+            width=74,
             height=36,
             corner_radius=r,
             fg_color=_THEME["surface"],
@@ -3772,6 +3865,287 @@ class RecallDeskApp(ctk.CTk):
         )
         self.copy_btn.pack(side="left", expand=True, fill="x", padx=(0, 6))
 
+        self.preview_btn = ctk.CTkButton(
+            actions,
+            text="Preview",
+            width=68,
+            height=36,
+            corner_radius=r,
+            fg_color=_THEME["surface"],
+            hover_color=_THEME["selected"],
+            border_width=1,
+            border_color=_THEME["border"],
+            text_color=_THEME["text"],
+            font=ctk.CTkFont(family=ff, size=t_ui, weight="bold"),
+            state="disabled",
+            command=self._open_media_preview_modal,
+        )
+        self.preview_btn.pack(side="left", padx=(0, 6))
+
+        # ── Card 1: Transcript (clean tinted badge + range + editable preview_text) ──
+        self.desc_section = ctk.CTkFrame(
+            self.inspector,
+            corner_radius=r,
+            fg_color=_THEME["surface"],
+            border_width=1,
+            border_color=_THEME["border"],
+        )
+        self.desc_section.pack(fill="x", padx=16, pady=(0, 10))
+
+        preview_hdr = ctk.CTkFrame(self.desc_section, fg_color="transparent")
+        preview_hdr.pack(fill="x", padx=12, pady=(10, 4))
+
+        ctk.CTkLabel(
+            preview_hdr,
+            text="💬",
+            width=28,
+            height=28,
+            corner_radius=8,
+            fg_color=("#D1FAE5", "#064E3B"),
+            text_color=("#059669", "#34D399"),
+            font=ctk.CTkFont(family=ff, size=13, weight="bold"),
+        ).pack(side="left", padx=(0, 8))
+
+        self.preview_toggle_btn = ctk.CTkButton(
+            preview_hdr,
+            text="▾  Transcript",
+            height=26,
+            anchor="w",
+            corner_radius=max(4, r - 2),
+            font=ctk.CTkFont(family=ff, size=t_ui, weight="bold"),
+            fg_color="transparent",
+            hover_color=_THEME["panel"],
+            text_color=_THEME["text"],
+            command=self._toggle_preview,
+        )
+        self.preview_toggle_btn.pack(side="left")
+
+        self.save_desc_btn = ctk.CTkButton(
+            preview_hdr,
+            text="Save",
+            width=52,
+            height=24,
+            corner_radius=6,
+            font=ctk.CTkFont(family=ff, size=11, weight="bold"),
+            fg_color=_THEME["primary"],
+            hover_color=_THEME["primary_hover"],
+            text_color="#FFFFFF",
+            state="disabled",
+            command=self._save_description_transcript,
+        )
+        self.save_desc_btn.pack(side="right", padx=(6, 0))
+
+        self.transcript_range_lbl = ctk.CTkLabel(
+            preview_hdr,
+            text="",
+            font=ctk.CTkFont(family=ff, size=11),
+            text_color=_THEME["muted"],
+        )
+        self.transcript_range_lbl.pack(side="right")
+
+        self.preview_wrap = ctk.CTkFrame(self.desc_section, fg_color="transparent")
+        self.preview_wrap.pack(fill="x", padx=8, pady=(0, 8))
+        self.preview_wrap.grid_columnconfigure(0, weight=1)
+
+        self.match_banner = ctk.CTkLabel(
+            self.preview_wrap,
+            text="",
+            anchor="w",
+            justify="left",
+            wraplength=236,
+            corner_radius=6,
+            padx=10,
+            pady=5,
+            font=ctk.CTkFont(family=ff, size=t_cap),
+            fg_color=_THEME["selected"],
+            text_color=_THEME["accent_text"],
+        )
+        self.match_banner.grid(row=0, column=0, sticky="ew", padx=4, pady=(4, 0))
+        self.match_banner.grid_remove()
+
+        self.preview_text = ctk.CTkTextbox(
+            self.preview_wrap,
+            height=110,
+            wrap="word",
+            corner_radius=6,
+            border_width=0,
+            font=ctk.CTkFont(family=ff, size=t_trans),
+            fg_color="transparent",
+            text_color=_THEME["text"],
+        )
+        _apply_transcript_spacing(self.preview_text)
+        self.preview_text.grid(row=1, column=0, sticky="ew", padx=4, pady=(2, 2))
+        self.preview_text.configure(state="disabled")
+        self.preview_text.bind("<Control-s>", lambda _e: self._save_description_transcript())
+
+        # ── Card 2: Metadata (bullets left + rounded thumbnail right) ───────────
+        self.metadata_card = ctk.CTkFrame(
+            self.inspector,
+            corner_radius=r,
+            fg_color=_THEME["surface"],
+            border_width=1,
+            border_color=_THEME["border"],
+        )
+        self.metadata_card.pack(fill="x", padx=16, pady=(0, 10))
+
+        meta_body = ctk.CTkFrame(self.metadata_card, fg_color="transparent")
+        meta_body.pack(fill="x", padx=12, pady=10)
+
+        self.thumb_card = ctk.CTkFrame(
+            meta_body,
+            width=92,
+            height=108,
+            corner_radius=max(6, r),
+            fg_color="#A2226A",
+            cursor="hand2",
+        )
+        if cfg.show_thumbnail:
+            self.thumb_card.pack(side="right", padx=(10, 0), pady=2)
+        self.thumb_card.pack_propagate(False)
+        self.thumb_label = ctk.CTkLabel(
+            self.thumb_card,
+            text="Select",
+            wraplength=84,
+            justify="center",
+            font=ctk.CTkFont(family=ff, size=11, weight="bold"),
+            text_color="#FFFFFF",
+            cursor="hand2",
+        )
+        self.thumb_label.place(relx=0.5, rely=0.5, anchor="center")
+        self.thumb_card.bind("<Button-1>", lambda _e: self._open_media_preview_modal())
+        self.thumb_label.bind("<Button-1>", lambda _e: self._open_media_preview_modal())
+        self._preview_req_id = getattr(self, "_preview_req_id", 0)
+        self._thumb_ctk_img = None
+
+        meta_left = ctk.CTkFrame(meta_body, fg_color="transparent")
+        meta_left.pack(side="left", fill="both", expand=True)
+
+        meta_hdr = ctk.CTkFrame(meta_left, fg_color="transparent")
+        meta_hdr.pack(fill="x", pady=(0, 6))
+        ctk.CTkLabel(
+            meta_hdr,
+            text="i",
+            width=28,
+            height=28,
+            corner_radius=14,
+            fg_color=("#E0E7FF", "#312E81"),
+            text_color=("#4F46E5", "#A5B4FC"),
+            font=ctk.CTkFont(family=ff, size=13, weight="bold"),
+        ).pack(side="left", padx=(0, 8))
+        ctk.CTkLabel(
+            meta_hdr,
+            text="Metadata",
+            font=ctk.CTkFont(family=ff, size=t_ui, weight="bold"),
+            text_color=_THEME["text"],
+        ).pack(side="left")
+
+        self.meta_bullets_lbl = ctk.CTkLabel(
+            meta_left,
+            text="• Select an item to view details",
+            anchor="w",
+            justify="left",
+            wraplength=150,
+            font=ctk.CTkFont(family=ff, size=t_cap),
+            text_color=_THEME["text"],
+        )
+        self.meta_bullets_lbl.pack(fill="x", anchor="w")
+
+        # ── Card 3: Summary (document badge + concise paragraph + Edit button) ──
+        self.summary_card = ctk.CTkFrame(
+            self.inspector,
+            corner_radius=r,
+            fg_color=_THEME["surface"],
+            border_width=1,
+            border_color=_THEME["border"],
+        )
+        self.summary_card.pack(fill="x", padx=16, pady=(0, 10))
+
+        sum_hdr = ctk.CTkFrame(self.summary_card, fg_color="transparent")
+        sum_hdr.pack(fill="x", padx=12, pady=(10, 4))
+        ctk.CTkLabel(
+            sum_hdr,
+            text="📄",
+            width=28,
+            height=28,
+            corner_radius=8,
+            fg_color=("#D1FAE5", "#064E3B"),
+            text_color=("#059669", "#34D399"),
+            font=ctk.CTkFont(family=ff, size=13, weight="bold"),
+        ).pack(side="left", padx=(0, 8))
+        ctk.CTkLabel(
+            sum_hdr,
+            text="Summary",
+            font=ctk.CTkFont(family=ff, size=t_ui, weight="bold"),
+            text_color=_THEME["text"],
+        ).pack(side="left")
+        self.edit_summary_btn = ctk.CTkButton(
+            sum_hdr,
+            text="Edit",
+            width=48,
+            height=24,
+            corner_radius=6,
+            fg_color="transparent",
+            hover_color=_THEME["panel"],
+            border_width=1,
+            border_color=_THEME["border"],
+            text_color=_THEME["text"],
+            font=ctk.CTkFont(family=ff, size=11, weight="bold"),
+            state="disabled",
+            command=self._open_edit_summary_dialog,
+        )
+        self.edit_summary_btn.pack(side="right")
+
+        self.summary_card_lbl = ctk.CTkLabel(
+            self.summary_card,
+            text="Select any item to view its structured summary.",
+            anchor="w",
+            justify="left",
+            wraplength=236,
+            font=ctk.CTkFont(family=ff, size=t_cap),
+            text_color=_THEME["text"],
+        )
+        self.summary_card_lbl.pack(fill="x", padx=12, pady=(0, 10))
+
+        # ── Card 4: Insights (lightbulb badge + checkmark list) ────────────────
+        self.insights_card = ctk.CTkFrame(
+            self.inspector,
+            corner_radius=r,
+            fg_color=_THEME["surface"],
+            border_width=1,
+            border_color=_THEME["border"],
+        )
+        self.insights_card.pack(fill="x", padx=16, pady=(0, 12))
+
+        ins_hdr = ctk.CTkFrame(self.insights_card, fg_color="transparent")
+        ins_hdr.pack(fill="x", padx=12, pady=(10, 4))
+        ctk.CTkLabel(
+            ins_hdr,
+            text="💡",
+            width=28,
+            height=28,
+            corner_radius=8,
+            fg_color=("#FFEDD5", "#431407"),
+            text_color=("#EA580C", "#FB923C"),
+            font=ctk.CTkFont(family=ff, size=13, weight="bold"),
+        ).pack(side="left", padx=(0, 8))
+        ctk.CTkLabel(
+            ins_hdr,
+            text="Insights",
+            font=ctk.CTkFont(family=ff, size=t_ui, weight="bold"),
+            text_color=_THEME["text"],
+        ).pack(side="left")
+
+        self.insights_lbl = ctk.CTkLabel(
+            self.insights_card,
+            text="✓ Structured takeaways appear here",
+            anchor="w",
+            justify="left",
+            wraplength=236,
+            font=ctk.CTkFont(family=ff, size=t_cap),
+            text_color=("#047857", "#6EE7B7"),
+        )
+        self.insights_lbl.pack(fill="x", padx=12, pady=(0, 10))
+
         # Your note (auto-saving)
         ctk.CTkLabel(
             self.inspector,
@@ -3783,7 +4157,7 @@ class RecallDeskApp(ctk.CTk):
 
         self.note_box = ctk.CTkTextbox(
             self.inspector,
-            height=74,
+            height=68,
             wrap="word",
             corner_radius=r,
             fg_color=_THEME["surface"],
@@ -3805,7 +4179,7 @@ class RecallDeskApp(ctk.CTk):
             text_color=_THEME["muted"],
             anchor="w",
         )
-        self.auto_saved_lbl.pack(fill="x", padx=16, pady=(0, 14))
+        self.auto_saved_lbl.pack(fill="x", padx=16, pady=(0, 12))
 
         # Topics (flex-wrap pills with 6px gap + '+ Add topic')
         ctk.CTkLabel(
@@ -3864,82 +4238,6 @@ class RecallDeskApp(ctk.CTk):
         )
         self.add_topic_entry.bind("<Return>", self._commit_new_topic)
         self.add_topic_entry.bind("<Escape>", lambda _e: self.add_topic_entry.pack_forget())
-
-        # Transcript / Description section (smaller 12px / 1.55 line-height)
-        self.desc_section = ctk.CTkFrame(self.inspector, fg_color="transparent")
-        self.desc_section.pack(fill="x", padx=16, pady=(10, 14))
-
-        preview_hdr = ctk.CTkFrame(self.desc_section, fg_color="transparent")
-        preview_hdr.pack(fill="x", pady=(0, 6))
-        self.preview_toggle_btn = ctk.CTkButton(
-            preview_hdr,
-            text="▾  DESCRIPTION / TRANSCRIPT",
-            height=24,
-            anchor="w",
-            corner_radius=max(4, r - 2),
-            font=ctk.CTkFont(family=ff, size=t_cap, weight="bold"),
-            fg_color="transparent",
-            hover_color=_THEME["surface"],
-            text_color=_THEME["muted"],
-            command=self._toggle_preview,
-        )
-        self.preview_toggle_btn.pack(side="left")
-
-        self.save_desc_btn = ctk.CTkButton(
-            preview_hdr,
-            text="Save",
-            width=58,
-            height=26,
-            corner_radius=6,
-            font=ctk.CTkFont(family=ff, size=12, weight="bold"),
-            fg_color=_THEME["primary"],
-            hover_color=_THEME["primary_hover"],
-            text_color="#FFFFFF",
-            state="disabled",
-            command=self._save_description_transcript,
-        )
-        self.save_desc_btn.pack(side="right")
-
-        self.preview_wrap = ctk.CTkFrame(
-            self.desc_section,
-            corner_radius=r,
-            fg_color=_THEME["surface"],
-            border_width=1,
-            border_color=_THEME["border"],
-        )
-        self.preview_wrap.pack(fill="x")
-        self.preview_wrap.grid_columnconfigure(0, weight=1)
-
-        self.match_banner = ctk.CTkLabel(
-            self.preview_wrap,
-            text="",
-            anchor="w",
-            justify="left",
-            wraplength=236,
-            corner_radius=6,
-            padx=10,
-            pady=5,
-            font=ctk.CTkFont(family=ff, size=t_cap),
-            fg_color=_THEME["selected"],
-            text_color=_THEME["accent_text"],
-        )
-        self.match_banner.grid(row=0, column=0, sticky="ew", padx=10, pady=(10, 0))
-        self.match_banner.grid_remove()
-
-        self.preview_text = ctk.CTkTextbox(
-            self.preview_wrap,
-            height=170,
-            wrap="word",
-            corner_radius=6,
-            border_width=0,
-            font=ctk.CTkFont(family=ff, size=t_trans),
-            fg_color="transparent",
-            text_color=_THEME["text"],
-        )
-        _apply_transcript_spacing(self.preview_text)
-        self.preview_text.grid(row=1, column=0, sticky="ew", padx=12, pady=10)
-        self.preview_text.configure(state="disabled")
-        self.preview_text.bind("<Control-s>", lambda _e: self._save_description_transcript())
 
         # Bottom Status Bar spanning all columns
         self.status_label = ctk.CTkLabel(
@@ -4103,7 +4401,10 @@ class RecallDeskApp(ctk.CTk):
         wrap_w = max(210, target - 48)
         self.detail_title.configure(wraplength=wrap_w)
         self.detail_meta.configure(wraplength=wrap_w)
-        self.match_banner.configure(wraplength=max(190, wrap_w - 24))
+        self.match_banner.configure(wraplength=max(180, wrap_w - 32))
+        self.summary_card_lbl.configure(wraplength=max(180, wrap_w - 28))
+        self.insights_lbl.configure(wraplength=max(180, wrap_w - 28))
+        self.meta_bullets_lbl.configure(wraplength=max(115, wrap_w - 118 if self.thumb_card.winfo_manager() else wrap_w - 28))
         self._schedule_topic_reflow()
 
     def _apply_treeview_style(self, mode: str) -> None:
@@ -4432,9 +4733,14 @@ class RecallDeskApp(ctk.CTk):
 
         first_iid: str | None = None
         for idx, item in enumerate(results):
-            iid = f"{'L' if item.is_link else 'D'}_{item.doc_id}"
+            prefix = "L" if item.is_link else ("P" if item.is_phone else "D")
+            iid = f"{prefix}_{item.doc_id}"
             self._results_by_iid[iid] = item
-            badge = item.ext.lstrip(".").upper() or "FILE"
+            badge = (
+                f"📱 {item.ext.lstrip('.').upper() or 'FILE'}"
+                if item.is_phone
+                else (item.ext.lstrip(".").upper() or "FILE")
+            )
             tag = "odd" if idx % 2 else "even"
             cat_display = item.topic_category or item.category
             self.tree.insert(
@@ -4471,12 +4777,15 @@ class RecallDeskApp(ctk.CTk):
     # ── Right Detail Panel Rendering & Auto-Save ────────────────────────────────
     def _clear_inspector(self) -> None:
         self._selected_item = None
+        self._preview_req_id = getattr(self, "_preview_req_id", 0) + 1
+        self._thumb_ctk_img = None
         self.thumb_card.configure(fg_color=_THEME["panel"])
-        self.thumb_label.configure(text="No item selected", text_color=_THEME["muted"])
+        self.thumb_label.configure(image=None, text="No item selected", text_color=_THEME["muted"])
         self.detail_title.configure(text="No matching items")
         self.detail_meta.configure(text="")
         self.open_btn.configure(state="disabled")
         self.copy_btn.configure(state="disabled")
+        self.preview_btn.configure(state="disabled")
         self.more_btn.configure(state="disabled")
         self.add_topic_btn.configure(state="disabled")
         self.note_box.configure(state="normal")
@@ -4486,6 +4795,11 @@ class RecallDeskApp(ctk.CTk):
         self.preview_text.delete("1.0", "end")
         self.preview_text.configure(state="disabled")
         self.save_desc_btn.configure(state="disabled")
+        self.edit_summary_btn.configure(state="disabled")
+        self.transcript_range_lbl.configure(text="")
+        self.meta_bullets_lbl.configure(text="• Select an item to view details")
+        self.summary_card_lbl.configure(text="Select any item to view its structured summary.")
+        self.insights_lbl.configure(text="✓ Structured takeaways appear here")
         self._render_topics([])
 
     def _display_item(self, item: SearchResult) -> None:
@@ -4494,16 +4808,50 @@ class RecallDeskApp(ctk.CTk):
         title_str = _display_title(item)
         self.detail_title.configure(text=title_str)
 
-        # Thumbnail hero banner
+        structured = build_structured_detail(item)
+
+        # Thumbnail card inside Metadata
         banner_bg = _THUMB_COLORS.get(item.category, "#2563EB")
         self.thumb_card.configure(fg_color=banner_bg)
         if item.is_link:
-            thumb_caption = f"{item.category} thumbnail" if item.category != "Web" else "Web bookmark"
+            thumb_caption = f"{item.category}\nthumbnail" if item.category != "Web" else "Web\nbookmark"
         else:
-            pages = f" · {item.page_count}p" if item.page_count else ""
+            pages = f"\n{item.page_count}p" if item.page_count else ""
             ext = item.ext.lstrip(".").upper() or "FILE"
-            thumb_caption = f"{ext} document{pages}"
-        self.thumb_label.configure(text=thumb_caption, text_color="#FFFFFF")
+            thumb_caption = f"{ext}{pages}"
+        self._thumb_ctk_img = None
+        self.thumb_label.configure(image=None, text=thumb_caption, text_color="#FFFFFF")
+        self.preview_btn.configure(state="normal")
+        self._preview_req_id = getattr(self, "_preview_req_id", 0) + 1
+        req_id = self._preview_req_id
+        thumb_url = structured.thumbnail_url
+
+        def _load_thumb() -> None:
+            pil = load_thumbnail_pil(item, thumbnail_url=thumb_url, size=(92, 108))
+            if pil is None:
+                return
+
+            def _apply() -> None:
+                if req_id != getattr(self, "_preview_req_id", 0) or not self.thumb_label.winfo_exists():
+                    return
+                ctk_im = ctk.CTkImage(light_image=pil, dark_image=pil, size=(92, 108))
+                self._thumb_ctk_img = ctk_im
+                self.thumb_card.configure(fg_color=_THEME["panel"])
+                self.thumb_label.configure(image=ctk_im, text="")
+
+            try:
+                self.after(0, _apply)
+            except Exception:
+                pass
+
+        if thumb_url or (not item.is_link and item.path.is_file()):
+            threading.Thread(target=_load_thumb, daemon=True).start()
+
+        self.transcript_range_lbl.configure(text=structured.transcript_range)
+        self.meta_bullets_lbl.configure(text="\n".join(f"• {b}" for b in structured.metadata_bullets))
+        self.summary_card_lbl.configure(text=structured.summary_text)
+        self.insights_lbl.configure(text="\n".join(f"✓  {ins}" for ins in structured.insights))
+        self.edit_summary_btn.configure(state="normal")
 
         cat_display = item.topic_category or item.category
         if item.is_link:
@@ -4547,7 +4895,7 @@ class RecallDeskApp(ctk.CTk):
         )
         if snippet:
             self.match_banner.configure(text=f"Match: {snippet.replace('«', '[').replace('»', ']')}")
-            self.match_banner.grid(row=0, column=0, sticky="ew", padx=10, pady=(10, 0))
+            self.match_banner.grid(row=0, column=0, sticky="ew", padx=4, pady=(4, 0))
         else:
             self.match_banner.grid_remove()
 
@@ -4561,7 +4909,7 @@ class RecallDeskApp(ctk.CTk):
             self.desc_section.pack_forget()
         else:
             if not self.desc_section.winfo_manager():
-                self.desc_section.pack(fill="x", padx=16, pady=(10, 14))
+                self.desc_section.pack(fill="x", padx=16, pady=(0, 10), before=self.metadata_card)
 
     def _on_topics_frame_configure(self, event) -> None:
         if event.width != self._last_topics_width and event.width > 40:
@@ -4727,11 +5075,11 @@ class RecallDeskApp(ctk.CTk):
     def _toggle_preview(self) -> None:
         self._preview_open = not self._preview_open
         if self._preview_open:
-            self.preview_wrap.pack(fill="x")
-            self.preview_toggle_btn.configure(text="▾  DESCRIPTION / TRANSCRIPT")
+            self.preview_wrap.pack(fill="x", padx=8, pady=(0, 8))
+            self.preview_toggle_btn.configure(text="▾  Transcript")
         else:
             self.preview_wrap.pack_forget()
-            self.preview_toggle_btn.configure(text="▸  DESCRIPTION / TRANSCRIPT")
+            self.preview_toggle_btn.configure(text="▸  Transcript")
 
     def _search_keyword(self, keyword: str) -> None:
         self.search_var.set(keyword)
@@ -4870,8 +5218,11 @@ class RecallDeskApp(ctk.CTk):
             font=(self._font_family, 11),
         )
         menu.add_command(label="Edit Summary & Details…", command=self._open_edit_summary_dialog)
-        if not self._selected_item.is_link:
+        if self._selected_item.is_link:
+            menu.add_command(label="Re-fetch Link Details", command=self._refetch_selected_link)
+        else:
             menu.add_command(label="Open Containing Folder", command=self._reveal_selected)
+        menu.add_command(label="Refresh Incomplete Links", command=self._refresh_incomplete_links)
         menu.add_separator()
         menu.add_command(label="Export as Markdown (.md)…   Ctrl+E", command=self._export_selected_markdown)
         menu.add_command(label="Copy as Markdown", command=self._copy_selected_markdown)
@@ -4887,6 +5238,108 @@ class RecallDeskApp(ctk.CTk):
             menu.tk_popup(x, y)
         finally:
             menu.grab_release()
+
+    def _merge_link_keywords(self, old_keywords: str, new_keywords: str) -> str:
+        merged: list[str] = []
+        for raw in (new_keywords + "," + old_keywords).split(","):
+            tok = raw.strip().lower()
+            if tok and tok not in merged:
+                merged.append(tok)
+        return ", ".join(merged[:14])
+
+    def _refetch_selected_link(self) -> None:
+        item = self._selected_item
+        if not item or not item.is_link or not item.url:
+            return
+        self._flush_note_autosave()
+        target_id = item.doc_id
+        url = item.url
+        existing_notes = item.user_notes
+        existing_kws = item.keywords
+        self.status_label.configure(text=f"Re-fetching details for {url[:55]}…")
+
+        def worker() -> None:
+            try:
+                info = extract_link_info(url, user_note=existing_notes, timeout=10.0)
+                if info.content or (info.title and info.title.lower() not in {"instagram", "threads", "linkedin"}):
+                    merged_kws = self._merge_link_keywords(existing_kws, info.keywords)
+                    self.db.upsert_link(
+                        url=url,
+                        platform=info.platform,
+                        title=info.title,
+                        author=info.author or item.author,
+                        description=info.description,
+                        keywords=merged_kws,
+                        content=info.content,
+                        user_notes=existing_notes,
+                    )
+                    self.after(
+                        0,
+                        lambda: (
+                            self._run_search(force=True),
+                            self._refresh_selected_after_silent_save((True, target_id)),
+                            self.status_label.configure(text=f"Updated: {info.title[:65]} ({info.fetch_note})"),
+                        ),
+                    )
+                else:
+                    self.after(0, lambda: self.status_label.configure(text=info.fetch_note))
+            except Exception as exc:
+                self.after(0, lambda e=exc: self.status_label.configure(text=f"Could not re-fetch link: {e}"))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _refresh_incomplete_links(self) -> None:
+        rows = self.db.list_incomplete_links(limit=250)
+        if not rows:
+            messagebox.showinfo("All Links Enriched", "All saved links already have rich metadata and summaries.", parent=self)
+            return
+        self.status_label.configure(text=f"Refreshing {len(rows)} incomplete link(s)…")
+
+        def worker() -> None:
+            updated = 0
+            for idx, row in enumerate(rows, start=1):
+                url = str(row["url"])
+                old_notes = str(row.get("user_notes") or "")
+                old_kws = str(row.get("keywords") or "")
+                old_author = str(row.get("author") or "")
+                try:
+                    info = extract_link_info(url, user_note=old_notes, timeout=8.0)
+                    has_rich = "[Meta]" in info.content or (
+                        bool(info.content.strip())
+                        and "click Edit" not in info.description
+                        and "limited preview" not in info.fetch_note.lower()
+                    )
+                    if has_rich:
+                        self.db.upsert_link(
+                            url=url,
+                            platform=info.platform,
+                            title=info.title,
+                            author=info.author or old_author,
+                            description=info.description,
+                            keywords=self._merge_link_keywords(old_kws, info.keywords),
+                            content=info.content,
+                            user_notes=old_notes,
+                        )
+                        updated += 1
+                except Exception:
+                    continue
+                if idx % 5 == 0 or idx == len(rows):
+                    self.after(
+                        0,
+                        lambda i=idx, tot=len(rows), upd=updated: self.status_label.configure(
+                            text=f"Refreshing links ({i}/{tot}) — {upd} enriched…"
+                        ),
+                    )
+            self.after(
+                0,
+                lambda upd=updated, tot=len(rows): (
+                    self._refresh_categories(),
+                    self._run_search(force=True),
+                    self.status_label.configure(text=f"Link refresh complete: enriched {upd} of {tot} link(s)."),
+                ),
+            )
+
+        threading.Thread(target=worker, daemon=True).start()
 
     def _export_selected_markdown(self, dest_path: Path | None = None) -> Path | None:
         if not self._selected_item:
@@ -4959,8 +5412,165 @@ class RecallDeskApp(ctk.CTk):
         self._run_search(force=True)
         self.status_label.configure(text=f"Removed '{title}'.")
 
+    def _open_media_preview_modal(self) -> None:
+        """Open a clean lightbox modal showing full-size Image, Video storyboard/frame, Reel cover, or PDF cover."""
+        item = self._selected_item
+        if not item:
+            return
+        ff = self._font_family
+        structured = build_structured_detail(item)
+        title_str = _display_title(item)
+
+        win = _SafeCTkToplevel(self)
+        win._deactivate_windows_window_header_manipulation = True
+        win.title(f"Preview — {title_str[:60]}")
+        win.geometry("760x590")
+        win.minsize(560, 440)
+        win.transient(self)
+        win.grab_set()
+        win.configure(fg_color=_THEME["bg"])
+        if ICON_ICO_PATH.exists():
+            self.after(50, lambda w=win: w.iconbitmap(str(ICON_ICO_PATH)) if w.winfo_exists() else None)
+
+        header = ctk.CTkFrame(win, fg_color=_THEME["panel"], corner_radius=0, height=54)
+        header.pack(fill="x")
+        header.pack_propagate(False)
+        ctk.CTkLabel(
+            header,
+            text=title_str[:70],
+            font=ctk.CTkFont(family=ff, size=14, weight="bold"),
+            text_color=_THEME["text"],
+            anchor="w",
+        ).pack(side="left", fill="x", expand=True, padx=16)
+
+        ctk.CTkButton(
+            header,
+            text="Close",
+            width=74,
+            height=32,
+            corner_radius=8,
+            fg_color=_THEME["surface"],
+            hover_color=_THEME["selected"],
+            border_width=1,
+            border_color=_THEME["border"],
+            text_color=_THEME["text"],
+            command=win.destroy,
+        ).pack(side="right", padx=(6, 14))
+
+        ctk.CTkButton(
+            header,
+            text="Open / Play" if not item.is_link else f"Open on {item.category}",
+            width=128,
+            height=32,
+            corner_radius=8,
+            fg_color=_THEME["primary"],
+            hover_color=_THEME["primary_hover"],
+            text_color="#FFFFFF",
+            font=ctk.CTkFont(family=ff, size=12, weight="bold"),
+            command=lambda: (self._open_selected(), win.destroy()),
+        ).pack(side="right", padx=(6, 0))
+
+        body = ctk.CTkFrame(win, fg_color="transparent")
+        body.pack(fill="both", expand=True, padx=16, pady=12)
+
+        subtitle_lbl = ctk.CTkLabel(
+            body,
+            text="Loading high-resolution preview…",
+            font=ctk.CTkFont(family=ff, size=12),
+            text_color=_THEME["muted"],
+            anchor="w",
+        )
+        subtitle_lbl.pack(fill="x", pady=(0, 8))
+
+        canvas_box = ctk.CTkFrame(body, fg_color=_THEME["surface"], corner_radius=12, border_width=1, border_color=_THEME["border"])
+        canvas_box.pack(fill="both", expand=True)
+
+        img_lbl = ctk.CTkLabel(
+            canvas_box,
+            text="Preparing visual preview…",
+            font=ctk.CTkFont(family=ff, size=13),
+            text_color=_THEME["muted"],
+        )
+        img_lbl.pack(expand=True, padx=12, pady=12)
+
+        strip = ctk.CTkFrame(body, fg_color="transparent")
+        win._modal_imgs = []  # keep strong references to CTkImage instances
+
+        def _worker() -> None:
+            payload = load_full_preview_payload(item, thumbnail_url=structured.thumbnail_url, max_size=(690, 410))
+
+            def _render() -> None:
+                if not win.winfo_exists():
+                    return
+                if payload.main_image is not None:
+                    w, h = payload.main_image.size
+                    ctk_main = ctk.CTkImage(light_image=payload.main_image, dark_image=payload.main_image, size=(w, h))
+                    win._modal_imgs.append(ctk_main)
+                    img_lbl.configure(image=ctk_main, text="")
+                    subtitle_lbl.configure(text=payload.subtitle or f"{item.category} · {structured.summary_text[:110]}")
+                else:
+                    img_lbl.configure(
+                        image=None,
+                        text=f"No direct image/video preview available.\n\n{structured.summary_text[:240]}",
+                        wraplength=520,
+                    )
+                    subtitle_lbl.configure(text=f"{item.category} · Use 'Open / Play' above to view full media")
+
+                if payload.storyboard:
+                    strip.pack(fill="x", pady=(10, 0))
+                    ctk.CTkLabel(
+                        strip,
+                        text="Video Timeline:",
+                        font=ctk.CTkFont(family=ff, size=11, weight="bold"),
+                        text_color=_THEME["muted"],
+                    ).pack(side="left", padx=(0, 8))
+                    for ts_label, fr_pil in payload.storyboard:
+                        fw, fh = fr_pil.size
+                        ctk_fr = ctk.CTkImage(light_image=fr_pil, dark_image=fr_pil, size=(fw, fh))
+                        win._modal_imgs.append(ctk_fr)
+                        btn = ctk.CTkButton(
+                            strip,
+                            text=ts_label,
+                            image=ctk_fr,
+                            compound="top",
+                            width=fw + 8,
+                            height=fh + 22,
+                            corner_radius=8,
+                            fg_color=_THEME["surface"],
+                            hover_color=_THEME["selected"],
+                            border_width=1,
+                            border_color=_THEME["border"],
+                            text_color=_THEME["text"],
+                            font=ctk.CTkFont(family=ff, size=10, weight="bold"),
+                            command=lambda im=fr_pil: _show_frame_large(im),
+                        )
+                        btn.pack(side="left", padx=(0, 8))
+
+            def _show_frame_large(small_im) -> None:
+                # Re-use already rendered image scaled cleanly for quick inspect
+                from PIL import ImageOps
+                big = ImageOps.contain(small_im, (640, 380))
+                ctk_big = ctk.CTkImage(light_image=big, dark_image=big, size=big.size)
+                win._modal_imgs.append(ctk_big)
+                img_lbl.configure(image=ctk_big, text="")
+
+            try:
+                win.after(0, _render)
+            except Exception:
+                pass
+
+        threading.Thread(target=_worker, daemon=True).start()
+
     def _open_selected(self) -> None:
         if not self._selected_item:
+            return
+        if self._selected_item.is_phone:
+            messagebox.showinfo(
+                "Stored on Phone",
+                f"Device: {self._selected_item.source_device or 'Phone'}\n"
+                f"Phone Path: {self._selected_item.path}\n\n"
+                f"Open RecallMobile on your phone and tap 'Send to PC' on this file to pull a copy directly into RecallDesk.",
+            )
             return
         if self._selected_item.is_link:
             scheme = urllib.parse.urlsplit(self._selected_item.url).scheme.lower()
@@ -4976,6 +5586,9 @@ class RecallDeskApp(ctk.CTk):
 
     def _reveal_selected(self) -> None:
         if not self._selected_item or self._selected_item.is_link:
+            return
+        if self._selected_item.is_phone:
+            self._copy_selected_path()
             return
         if not self._selected_item.path.exists():
             messagebox.showerror("Missing File", f"File not found:\n{self._selected_item.path}")
@@ -5070,6 +5683,27 @@ class RecallDeskApp(ctk.CTk):
     def _open_share_dialog(self) -> None:
         ShareSetupDialog(self, self.db, self.share_port, self._share_token)
 
+    def set_remote_tunnel_enabled(self, enabled: bool) -> None:
+        if not enabled:
+            if self.tunnel_manager is not None:
+                self.tunnel_manager.stop()
+                self.tunnel_manager = None
+            if hasattr(self, "share_server"):
+                self.share_server.tunnel_manager = None
+            return
+        if self.tunnel_manager is None:
+            self.tunnel_manager = TunnelManager(
+                self.share_port,
+                self._share_token,
+                on_url_ready=lambda url: self.db.set_setting("remote_tunnel_url", url),
+                on_status_change=lambda msg: self._safe_ui_call(lambda m=msg: self.status_label.configure(text=m)),
+            )
+        else:
+            self.tunnel_manager.local_port = self.share_port
+        if hasattr(self, "share_server"):
+            self.share_server.tunnel_manager = self.tunnel_manager
+        self.tunnel_manager.start()
+
     def restart_share_server(self, *, lan_enabled: bool) -> None:
         if hasattr(self, "share_server"):
             self.share_server.stop()
@@ -5079,9 +5713,12 @@ class RecallDeskApp(ctk.CTk):
             lan_enabled=lan_enabled,
             auth_token=self._share_token,
             on_saved=lambda title: self._safe_ui_call(lambda t=title: self._on_link_saved(f"Captured: '{t}'")),
+            tunnel_manager=self.tunnel_manager,
         )
         self._share_running = self.share_server.start()
         self.share_port = self.share_server.port
+        if self.tunnel_manager is not None:
+            self.tunnel_manager.local_port = self.share_port
         self._refresh_categories()
 
     def _on_link_saved(self, status_msg: str) -> None:
@@ -5297,6 +5934,21 @@ class RecallDeskApp(ctk.CTk):
                     self.after_cancel(aid)
                 except Exception:
                     pass
+        if getattr(self, "tunnel_manager", None) is not None:
+            self.tunnel_manager.stop()
         if hasattr(self, "share_server"):
             self.share_server.stop()
+        should_spawn_bg = (
+            getattr(self, "_allow_background_handover", False)
+            and not self._live_dev
+            and self.db.get_setting("remote_tunnel_enabled", "1") != "0"
+        )
+        db_path = self.db.db_path
         self.destroy()
+        if should_spawn_bg:
+            try:
+                from doc_finder.app import spawn_bridge_daemon
+
+                spawn_bridge_daemon(db_path, delay_seconds=0.5)
+            except Exception:
+                pass

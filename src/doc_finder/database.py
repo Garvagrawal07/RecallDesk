@@ -46,6 +46,8 @@ class SearchResult:
     author: str = ""
     topic_category: str = ""
     subcategory: str = ""
+    is_phone: bool = False
+    source_device: str = ""
 
 
 def _build_fts_queries(raw_query: str) -> list[str]:
@@ -162,6 +164,34 @@ class DocumentDatabase:
                 CREATE TABLE IF NOT EXISTS app_settings (
                     key TEXT PRIMARY KEY,
                     value TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS mobile_items (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    device_id TEXT NOT NULL,
+                    device_name TEXT NOT NULL DEFAULT 'Phone',
+                    remote_path TEXT NOT NULL,
+                    relative_path TEXT NOT NULL,
+                    filename TEXT NOT NULL,
+                    ext TEXT NOT NULL,
+                    category TEXT NOT NULL,
+                    size_bytes INTEGER NOT NULL DEFAULT 0,
+                    mtime_ms INTEGER NOT NULL DEFAULT 0,
+                    description TEXT NOT NULL DEFAULT '',
+                    keywords TEXT NOT NULL DEFAULT '',
+                    preview_text TEXT NOT NULL DEFAULT '',
+                    synced_at REAL NOT NULL,
+                    UNIQUE(device_id, remote_path)
+                );
+
+                CREATE VIRTUAL TABLE IF NOT EXISTS mobile_items_fts USING fts5(
+                    filename,
+                    relative_path,
+                    category,
+                    description,
+                    keywords,
+                    preview_text,
+                    tokenize='porter unicode61'
                 );
                 """
             )
@@ -524,6 +554,24 @@ class DocumentDatabase:
         with self._connect() as conn:
             conn.execute("DELETE FROM links_fts WHERE rowid = ?", (link_id,))
             conn.execute("DELETE FROM saved_links WHERE id = ?", (link_id,))
+
+    def list_incomplete_links(self, limit: int = 300) -> list[dict[str, str | int]]:
+        """Return saved links missing extracted titles, summaries, or [Meta] engagement blocks."""
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT id, url, platform, title, author, description, keywords, user_notes, content
+                FROM saved_links
+                WHERE LOWER(TRIM(title)) IN ('', 'instagram', 'instagram saved item', 'threads', 'linkedin', 'web saved item')
+                   OR description LIKE '%click Edit%'
+                   OR description LIKE '%no extractable text%'
+                   OR COALESCE(content, '') NOT LIKE '[Meta]%'
+                ORDER BY updated_at DESC
+                LIMIT ?
+                """,
+                (limit,),
+            ).fetchall()
+        return [dict(r) for r in rows]
 
     def delete_document(self, doc_id: int) -> None:
         with self._connect() as conn:
@@ -935,6 +983,10 @@ class DocumentDatabase:
             source_filter in {"All Sources", "Documents", "Needs a note"}
             and not is_platform_cat
         )
+        include_phone = (
+            source_filter in {"All Sources", "Phone"}
+            and not is_platform_cat
+        )
         include_links = (
             source_filter in {"All Sources", "Needs a note", "Reels & Links", "YouTube", "Instagram", "LinkedIn", "WhatsApp"}
             and ext_group == "All"
@@ -949,6 +1001,15 @@ class DocumentDatabase:
                     category=category,
                     subcategory=subcategory,
                     needs_note_only=needs_note_only,
+                    limit=limit,
+                )
+            )
+        if include_phone:
+            results.extend(
+                self._search_mobile_items(
+                    query,
+                    ext_group=ext_group,
+                    category=category,
                     limit=limit,
                 )
             )
@@ -1256,4 +1317,286 @@ class DocumentDatabase:
             author=row["author"] or "",
             topic_category=row["topic_category"] or "Saved Media",
             subcategory=row["subcategory"] or f"{platform} Links",
+        )
+
+    # ── RecallMobile <-> RecallDesk Bridge Methods ──────────────────────────────
+    def get_mobile_item_count(self) -> int:
+        with self._connect() as conn:
+            return int(conn.execute("SELECT COUNT(*) FROM mobile_items").fetchone()[0])
+
+    def get_document_row(self, doc_id: int) -> dict | None:
+        with self._connect() as conn:
+            r = conn.execute(
+                "SELECT id, path, filename, ext, size_bytes FROM documents WHERE id = ?",
+                (int(doc_id),),
+            ).fetchone()
+            return dict(r) if r else None
+
+    def upsert_mobile_catalog(
+        self,
+        device_id: str,
+        device_name: str,
+        items: list[dict],
+        *,
+        replace_missing: bool = False,
+    ) -> dict:
+        clean_dev_id = (device_id or "android-phone").strip() or "android-phone"
+        clean_dev_name = (device_name or "Phone").strip() or "Phone"
+        now = time.time()
+        upserted = 0
+        removed = 0
+        seen_paths: set[str] = set()
+
+        with self._connect() as conn:
+            for item in items:
+                rpath = str(item.get("path") or "").strip()
+                fname = str(item.get("name") or item.get("filename") or "").strip()
+                if not rpath or not fname:
+                    continue
+                seen_paths.add(rpath)
+                rel = str(item.get("relative_path") or rpath)
+                raw_ext = str(item.get("ext") or "").strip().lower()
+                ext = f".{raw_ext.lstrip('.')}" if raw_ext else ""
+                cat = str(item.get("category") or "Phone Files").strip()
+                size_b = int(item.get("size_bytes") or 0)
+                mtime_ms = int(item.get("last_modified_ms") or item.get("mtime_ms") or 0)
+                desc = str(item.get("summary") or item.get("description") or "").strip()
+                kw = str(item.get("keywords") or "").strip()
+                prev = str(item.get("preview_text") or desc)[:4000]
+
+                existing = conn.execute(
+                    "SELECT id FROM mobile_items WHERE device_id = ? AND remote_path = ?",
+                    (clean_dev_id, rpath),
+                ).fetchone()
+                if existing:
+                    row_id = int(existing["id"])
+                    conn.execute(
+                        """
+                        UPDATE mobile_items
+                        SET device_name = ?, relative_path = ?, filename = ?, ext = ?,
+                            category = ?, size_bytes = ?, mtime_ms = ?, description = ?,
+                            keywords = ?, preview_text = ?, synced_at = ?
+                        WHERE id = ?
+                        """,
+                        (
+                            clean_dev_name, rel, fname, ext, cat, size_b, mtime_ms,
+                            desc, kw, prev, now, row_id,
+                        ),
+                    )
+                    conn.execute("DELETE FROM mobile_items_fts WHERE rowid = ?", (row_id,))
+                else:
+                    cur = conn.execute(
+                        """
+                        INSERT INTO mobile_items (
+                            device_id, device_name, remote_path, relative_path, filename,
+                            ext, category, size_bytes, mtime_ms, description, keywords,
+                            preview_text, synced_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            clean_dev_id, clean_dev_name, rpath, rel, fname, ext,
+                            cat, size_b, mtime_ms, desc, kw, prev, now,
+                        ),
+                    )
+                    row_id = int(cur.lastrowid)
+
+                conn.execute(
+                    """
+                    INSERT INTO mobile_items_fts (rowid, filename, relative_path, category, description, keywords, preview_text)
+                    VALUES (?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (row_id, fname, rel, cat, desc, kw, prev),
+                )
+                upserted += 1
+
+            if replace_missing and seen_paths:
+                existing_rows = conn.execute(
+                    "SELECT id, remote_path FROM mobile_items WHERE device_id = ?",
+                    (clean_dev_id,),
+                ).fetchall()
+                for er in existing_rows:
+                    if er["remote_path"] not in seen_paths:
+                        conn.execute("DELETE FROM mobile_items_fts WHERE rowid = ?", (er["id"],))
+                        conn.execute("DELETE FROM mobile_items WHERE id = ?", (er["id"],))
+                        removed += 1
+
+            total_mobile = int(conn.execute("SELECT COUNT(*) FROM mobile_items").fetchone()[0])
+        return {"upserted": upserted, "removed": removed, "total_mobile": total_mobile}
+
+    def export_bridge_catalog(
+        self,
+        *,
+        since: float = 0.0,
+        limit_docs: int = 2500,
+        limit_links: int = 1500,
+    ) -> dict:
+        with self._connect() as conn:
+            doc_rows = conn.execute(
+                """
+                SELECT id, path, filename, ext, category, topic_category, subcategory,
+                       size_bytes, mtime_ns, description, keywords, user_notes,
+                       preview_text, indexed_at
+                FROM documents
+                WHERE indexed_at >= ?
+                ORDER BY mtime_ns DESC
+                LIMIT ?
+                """,
+                (float(since), int(limit_docs)),
+            ).fetchall()
+
+            link_rows = conn.execute(
+                """
+                SELECT id, url, platform, title, author, description, keywords,
+                       user_notes, content, topic_category, subcategory, updated_at
+                FROM saved_links
+                WHERE updated_at >= ?
+                ORDER BY updated_at DESC
+                LIMIT ?
+                """,
+                (float(since), int(limit_links)),
+            ).fetchall()
+
+            docs = [
+                {
+                    "id": int(r["id"]),
+                    "path": r["path"],
+                    "filename": r["filename"],
+                    "ext": r["ext"],
+                    "category": r["topic_category"] or r["category"],
+                    "subcategory": r["subcategory"] or "",
+                    "size_bytes": int(r["size_bytes"] or 0),
+                    "mtime_ms": int((r["mtime_ns"] or 0) // 1_000_000),
+                    "description": r["description"] or "",
+                    "keywords": r["keywords"] or "",
+                    "user_notes": r["user_notes"] or "",
+                    "preview_text": (r["preview_text"] or "")[:2000],
+                    "indexed_at": float(r["indexed_at"] or 0.0),
+                }
+                for r in doc_rows
+            ]
+            links = [
+                {
+                    "id": int(r["id"]),
+                    "url": r["url"],
+                    "platform": r["platform"],
+                    "title": r["title"],
+                    "author": r["author"] or "",
+                    "category": r["topic_category"] or r["platform"],
+                    "subcategory": r["subcategory"] or "",
+                    "description": r["description"] or "",
+                    "keywords": r["keywords"] or "",
+                    "user_notes": r["user_notes"] or "",
+                    "preview_text": (r["content"] or "")[:2000],
+                    "updated_at": float(r["updated_at"] or 0.0),
+                }
+                for r in link_rows
+            ]
+        return {
+            "docs": docs,
+            "links": links,
+            "server_time": time.time(),
+        }
+
+    def _search_mobile_items(
+        self,
+        query: str,
+        *,
+        ext_group: str = "All",
+        category: str = "All",
+        limit: int = 100,
+    ) -> list[SearchResult]:
+        clauses: list[str] = []
+        params: list[str] = []
+        if ext_group == "PDF":
+            clauses.append("m.ext = '.pdf'")
+        elif ext_group == "Excel":
+            clauses.append("m.ext IN ('.xlsx', '.xlsm', '.csv')")
+        elif ext_group == "Word / ePub / PPT":
+            clauses.append("m.ext IN ('.docx', '.epub', '.pptx')")
+        elif ext_group == "Text / Code":
+            clauses.append("m.ext NOT IN ('.pdf', '.xlsx', '.xlsm', '.csv', '.docx', '.epub', '.pptx')")
+        if category and category != "All":
+            clauses.append("m.category LIKE ?")
+            params.append(f"%{category}%")
+
+        fts_candidates = _build_fts_queries(query)
+        with self._connect() as conn:
+            if not fts_candidates:
+                where = ("WHERE " + " AND ".join(clauses)) if clauses else ""
+                rows = conn.execute(
+                    f"""
+                    SELECT m.id, m.device_name, m.remote_path, m.relative_path, m.filename,
+                           m.ext, m.category, m.size_bytes, m.mtime_ms, m.description,
+                           m.keywords, m.preview_text, 0.0 AS score
+                    FROM mobile_items m
+                    {where}
+                    ORDER BY m.mtime_ms DESC
+                    LIMIT ?
+                    """,
+                    (*params, limit),
+                ).fetchall()
+                return [self._row_to_mobile_result(r) for r in rows]
+
+            extra = ("AND " + " AND ".join(clauses)) if clauses else ""
+            for fts_q in fts_candidates:
+                try:
+                    rows = conn.execute(
+                        f"""
+                        SELECT m.id, m.device_name, m.remote_path, m.relative_path, m.filename,
+                               m.ext, m.category, m.size_bytes, m.mtime_ms, m.description,
+                               m.keywords, m.preview_text,
+                               bm25(mobile_items_fts, 6.0, 3.0, 2.0, 4.0, 4.0, 1.0) AS score
+                        FROM mobile_items_fts
+                        JOIN mobile_items m ON m.id = mobile_items_fts.rowid
+                        WHERE mobile_items_fts MATCH ?
+                        {extra}
+                        ORDER BY score ASC, m.mtime_ms DESC
+                        LIMIT ?
+                        """,
+                        (fts_q, *params, limit),
+                    ).fetchall()
+                except sqlite3.OperationalError:
+                    rows = []
+                if rows:
+                    return [self._row_to_mobile_result(r) for r in rows]
+
+            like_val = f"%{query.strip()}%"
+            rows = conn.execute(
+                f"""
+                SELECT m.id, m.device_name, m.remote_path, m.relative_path, m.filename,
+                       m.ext, m.category, m.size_bytes, m.mtime_ms, m.description,
+                       m.keywords, m.preview_text, 0.0 AS score
+                FROM mobile_items m
+                WHERE (m.filename LIKE ? OR m.relative_path LIKE ? OR m.description LIKE ? OR m.keywords LIKE ?)
+                {extra}
+                ORDER BY m.mtime_ms DESC
+                LIMIT ?
+                """,
+                (like_val, like_val, like_val, like_val, *params, limit),
+            ).fetchall()
+            return [self._row_to_mobile_result(r) for r in rows]
+
+    @staticmethod
+    def _row_to_mobile_result(row: sqlite3.Row) -> SearchResult:
+        dev = str(row["device_name"] or "Phone")
+        return SearchResult(
+            doc_id=int(row["id"]),
+            path=Path(row["remote_path"]),
+            filename=f"{row['filename']}",
+            ext=row["ext"] or "",
+            category=f"Phone ({dev})",
+            size_bytes=int(row["size_bytes"] or 0),
+            mtime_ns=int(row["mtime_ms"] or 0) * 1_000_000,
+            page_count=None,
+            description=f"[On {dev}] {row['relative_path']} — {row['description']}".strip(" —"),
+            keywords=row["keywords"] or "",
+            user_notes="",
+            preview_text=row["preview_text"] or "",
+            snippet="",
+            score=float(row["score"] or 0.0),
+            is_link=False,
+            topic_category="Phone Files",
+            subcategory=row["category"] or "Phone",
+            is_phone=True,
+            source_device=dev,
         )

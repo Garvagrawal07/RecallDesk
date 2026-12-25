@@ -34,11 +34,15 @@ TEXT_EXTENSIONS = {
 }
 HTML_EXTENSIONS = {".html", ".htm"}
 SPREADSHEET_EXTENSIONS = {".xlsx", ".xlsm"}
+IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif", ".tif", ".tiff"}
+VIDEO_EXTENSIONS = {".mp4", ".mov", ".mkv", ".avi", ".webm", ".m4v", ".3gp"}
 SUPPORTED_EXTENSIONS = (
     {".pdf", ".docx", ".pptx", ".epub"}
     | SPREADSHEET_EXTENSIONS
     | HTML_EXTENSIONS
     | TEXT_EXTENSIONS
+    | IMAGE_EXTENSIONS
+    | VIDEO_EXTENSIONS
 )
 
 _HTML_SCRIPT_STYLE_RE = re.compile(r"<(script|style)[^>]*>.*?</\1>", re.IGNORECASE | re.DOTALL)
@@ -241,6 +245,52 @@ def _extract_text(path: Path) -> ExtractedDocument:
     )
 
 
+def _extract_image(path: Path) -> ExtractedDocument:
+    ext = path.suffix.lstrip(".").upper() or "IMAGE"
+    parts: list[str] = []
+    try:
+        from PIL import ExifTags, Image
+
+        with Image.open(path) as im:
+            w, h = im.size
+            fmt = (im.format or ext).upper()
+            parts.append(f"{fmt} image ({w}x{h})")
+            exif = getattr(im, "getexif", lambda: None)()
+            if exif:
+                for tag_id, val in exif.items():
+                    tname = ExifTags.TAGS.get(tag_id, "")
+                    if tname in {"Make", "Model", "DateTimeOriginal", "ImageDescription"} and str(val).strip():
+                        parts.append(f"{tname}: {str(val).strip()[:80]}")
+    except Exception:
+        parts.append(f"{ext} image file")
+    return ExtractedDocument(
+        text=normalize_whitespace(" | ".join(parts)),
+        page_count=None,
+        title_hint="",
+        file_type=ext,
+    )
+
+
+def _extract_video(path: Path) -> ExtractedDocument:
+    from doc_finder.media_preview import probe_video_metadata
+
+    ext = path.suffix.lstrip(".").upper() or "VIDEO"
+    dur_str, res_str, _ = probe_video_metadata(path)
+    meta_bits = []
+    if dur_str:
+        meta_bits.append(f"Duration: {dur_str}")
+    if res_str:
+        meta_bits.append(f"Resolution: {res_str}")
+    header = f"[Meta] {' | '.join(meta_bits)}\n" if meta_bits else ""
+    summary = " ".join(p for p in (f"{ext} video", f"({res_str})" if res_str else "", dur_str) if p)
+    return ExtractedDocument(
+        text=normalize_whitespace(f"{header}{summary}"),
+        page_count=None,
+        title_hint="",
+        file_type=ext,
+    )
+
+
 _EXTRACTORS: dict[str, Callable[[Path], ExtractedDocument]] = {
     ".pdf": _extract_pdf,
     ".docx": _extract_docx,
@@ -250,6 +300,8 @@ _EXTRACTORS: dict[str, Callable[[Path], ExtractedDocument]] = {
     ".xlsm": _extract_xlsx,
     **{ext: _extract_html for ext in HTML_EXTENSIONS},
     **{ext: _extract_text for ext in TEXT_EXTENSIONS},
+    **{ext: _extract_image for ext in IMAGE_EXTENSIONS},
+    **{ext: _extract_video for ext in VIDEO_EXTENSIONS},
 }
 
 
