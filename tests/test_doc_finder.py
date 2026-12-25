@@ -2135,6 +2135,57 @@ def test_bridge_login_requires_token_and_rate_limits(tmp_path: Path):
         srv.stop()
 
 
+def test_feedback_archive_excludes_secrets(tmp_path: Path):
+    import zipfile
+    from doc_finder.auth import create_local_account
+    from doc_finder.database import DocumentDatabase
+    from doc_finder.feedback import build_feedback_text, create_feedback_archive
+
+    db = DocumentDatabase(tmp_path / "fb.db")
+    create_local_account(db, "alice", "mysecretpass")
+    tok = db.get_or_create_share_token()
+    db.upsert_link(
+        url="https://example.com/private-note",
+        platform="Web",
+        title="Private Classified Blueprint",
+        author="me",
+        description="Confidential summary should not leak",
+        keywords="private",
+        content="SECRET_BODY_CONTENT",
+    )
+
+    summary_txt = build_feedback_text(
+        db,
+        category="Sync / Reel Issue",
+        summary="Tunnel check",
+        details="Works on Wi-Fi, 5G took 8s",
+        include_diagnostics=True,
+    )
+    assert "alice" in summary_txt
+    assert "Tunnel check" in summary_txt
+    assert tok not in summary_txt
+    assert "mysecretpass" not in summary_txt
+    assert "SECRET_BODY_CONTENT" not in summary_txt
+
+    res = create_feedback_archive(
+        db,
+        category="Sync / Reel Issue",
+        summary="Tunnel check",
+        details="Works on Wi-Fi, 5G took 8s",
+        include_diagnostics=True,
+        out_dir=tmp_path / "feedback",
+    )
+    assert res.archive_path.is_file()
+    with zipfile.ZipFile(res.archive_path, "r") as zf:
+        raw = "\n".join(zf.read(n).decode("utf-8", errors="ignore") for n in zf.namelist())
+    assert "alice" in raw
+    assert "Tunnel check" in raw
+    assert tok not in raw
+    assert "mysecretpass" not in raw
+    assert "SECRET_BODY_CONTENT" not in raw
+
+
+
 
 
 
