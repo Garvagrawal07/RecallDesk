@@ -321,7 +321,7 @@ def _cubic_bezier_y(t: float, x1: float = 0.4, y1: float = 0.0, x2: float = 0.2,
 
 
 class _NavRow(ctk.CTkFrame):
-    """Pixel-aligned sidebar item with fixed 20x20 icon box and exact 12px gap to label."""
+    """Pixel-aligned sidebar item with fixed 20x20 icon box, 12px gap, and safe word-wrap."""
 
     def __init__(
         self,
@@ -339,14 +339,14 @@ class _NavRow(ctk.CTkFrame):
     ) -> None:
         super().__init__(
             master,
-            height=40,
+            height=34,
             corner_radius=corner_radius,
             fg_color="transparent",
             cursor="hand2",
         )
-        self.pack_propagate(False)
         self._app = app
         self._command = command
+        self._has_count = has_count
         self._active = False
         self._collapsed = False
         self._base_fg: str | tuple[str, str] = "transparent"
@@ -377,6 +377,8 @@ class _NavRow(ctk.CTkFrame):
             self,
             text=label,
             anchor="w",
+            justify="left",
+            wraplength=self._compute_wrap_px(),
             fg_color="transparent",
             text_color=_THEME["text"],
             font=ctk.CTkFont(family=font_family, size=font_size),
@@ -406,12 +408,19 @@ class _NavRow(ctk.CTkFrame):
             w.configure(cursor="hand2")
             app._tooltips.append(_Tooltip(w, label, app))
 
+    def _compute_wrap_px(self) -> int:
+        sb_w = int(getattr(self._app, "SIDEBAR_EXPANDED", 220))
+        reserve = 104 if self._has_count else 74
+        return max(96, sb_w - reserve)
+
     def _apply_expanded_packing(self) -> None:
+        self.pack_propagate(True)
         self.icon_box.place_forget()
-        self.icon_box.pack(side="left", padx=(10, 0))
-        self.text_lbl.pack(side="left", fill="x", expand=True, padx=(12, 4))
+        self.text_lbl.configure(wraplength=self._compute_wrap_px())
+        self.icon_box.pack(side="left", padx=(10, 0), pady=6)
+        self.text_lbl.pack(side="left", fill="x", expand=True, padx=(10, 4), pady=6)
         if self.count_lbl is not None:
-            self.count_lbl.pack(side="right", padx=(0, 8))
+            self.count_lbl.pack(side="right", padx=(0, 8), pady=6)
 
     def set_collapsed(self, collapsed: bool) -> None:
         self._collapsed = collapsed
@@ -420,10 +429,11 @@ class _NavRow(ctk.CTkFrame):
         if self.count_lbl is not None:
             self.count_lbl.pack_forget()
         if collapsed:
-            super().configure(width=40)
+            self.pack_propagate(False)
+            super().configure(width=40, height=34)
             self.icon_box.place(relx=0.5, rely=0.5, anchor="center")
         else:
-            super().configure(width=196)
+            super().configure(width=max(136, int(getattr(self._app, "SIDEBAR_EXPANDED", 220)) - 24))
             self._apply_expanded_packing()
 
     def set_active(self, active: bool) -> None:
@@ -3807,7 +3817,7 @@ class RecallDeskApp(ctk.CTk):
             self._splitter_line.configure(fg_color=_THEME["border"])
         for row in self._nav_buttons.values():
             row.refresh_theme()
-        for extra_btn_name in ("import_wa_btn", "settings_btn"):
+        for extra_btn_name in ("import_wa_btn", "feedback_nav_btn", "settings_btn"):
             btn = getattr(self, extra_btn_name, None)
             if btn is not None and btn.winfo_exists():
                 btn.refresh_theme()
@@ -3931,7 +3941,7 @@ class RecallDeskApp(ctk.CTk):
         self.sidebar.pack_propagate(False)
 
         self.brand_row = ctk.CTkFrame(self.sidebar, fg_color="transparent")
-        self.brand_row.pack(fill="x", padx=12, pady=(16, 12))
+        self.brand_row.pack(fill="x", padx=12, pady=(12, 8))
 
         self.menu_toggle_btn = ctk.CTkButton(
             self.brand_row,
@@ -3958,11 +3968,11 @@ class RecallDeskApp(ctk.CTk):
         self.brand_label.pack(side="left", padx=(8, 0), fill="x", expand=True)
 
         self.add_cta_wrap = ctk.CTkFrame(self.sidebar, fg_color="transparent")
-        self.add_cta_wrap.pack(fill="x", padx=12, pady=(0, 12))
+        self.add_cta_wrap.pack(fill="x", padx=12, pady=(0, 8))
         self.add_cta_btn = ctk.CTkButton(
             self.add_cta_wrap,
             text="+ Add link or file",
-            height=40,
+            height=36,
             corner_radius=r,
             fg_color=_THEME["primary"],
             hover_color=_THEME["primary_hover"],
@@ -3973,27 +3983,10 @@ class RecallDeskApp(ctk.CTk):
         self.add_cta_btn.pack(fill="x")
         self._tooltips.append(_Tooltip(self.add_cta_btn, "Add link or file (Ctrl+L)", self))
 
-        for glyph, label, source_key in self._PRIMARY_NAV:
-            self._build_nav_row(glyph, label, source_key)
-
-        self.sources_divider = ctk.CTkFrame(self.sidebar, height=1, fg_color=_THEME["border"])
-        self.sources_divider.pack(fill="x", padx=14, pady=(12, 8))
-
-        self.sources_hdr = ctk.CTkLabel(
-            self.sidebar,
-            text="Sources",
-            font=ctk.CTkFont(family=ff, size=t_cap, weight="bold"),
-            text_color=_THEME["muted"],
-            anchor="w",
-        )
-        self.sources_hdr.pack(fill="x", padx=16, pady=(0, 6))
-
-        for glyph, label, source_key in self._SOURCE_NAV:
-            self._build_nav_row(glyph, label, source_key)
-
-        # Bottom actions: only Import WhatsApp chat and Settings and theme
+        # Pack footer actions BEFORE scrollable nav so Settings & Feedback stay pinned and never clip
         bottom_nav = ctk.CTkFrame(self.sidebar, fg_color="transparent")
-        bottom_nav.pack(side="bottom", fill="x", padx=12, pady=(8, 12))
+        bottom_nav.pack(side="bottom", fill="x", padx=10, pady=(4, 10))
+        ctk.CTkFrame(bottom_nav, height=1, fg_color=_THEME["border"]).pack(fill="x", padx=4, pady=(0, 6))
 
         self.import_wa_btn = _NavRow(
             bottom_nav,
@@ -4006,7 +3999,7 @@ class RecallDeskApp(ctk.CTk):
             command=self._import_whatsapp_dialog,
             app=self,
         )
-        self.import_wa_btn.pack(fill="x", pady=(0, 4))
+        self.import_wa_btn.pack(fill="x", pady=(0, 2))
 
         self.feedback_nav_btn = _NavRow(
             bottom_nav,
@@ -4019,7 +4012,7 @@ class RecallDeskApp(ctk.CTk):
             command=self._open_feedback_dialog,
             app=self,
         )
-        self.feedback_nav_btn.pack(fill="x", pady=(0, 4))
+        self.feedback_nav_btn.pack(fill="x", pady=(0, 2))
 
         self.settings_btn = _NavRow(
             bottom_nav,
@@ -4033,6 +4026,33 @@ class RecallDeskApp(ctk.CTk):
             app=self,
         )
         self.settings_btn.pack(fill="x")
+
+        self.nav_scroll = ctk.CTkScrollableFrame(
+            self.sidebar,
+            fg_color="transparent",
+            corner_radius=0,
+            scrollbar_button_color=_THEME["border"],
+            scrollbar_button_hover_color=_THEME["muted"],
+        )
+        self.nav_scroll.pack(fill="both", expand=True, padx=4, pady=(0, 2))
+
+        for glyph, label, source_key in self._PRIMARY_NAV:
+            self._build_nav_row(glyph, label, source_key)
+
+        self.sources_divider = ctk.CTkFrame(self.nav_scroll, height=1, fg_color=_THEME["border"])
+        self.sources_divider.pack(fill="x", padx=10, pady=(8, 6))
+
+        self.sources_hdr = ctk.CTkLabel(
+            self.nav_scroll,
+            text="Sources",
+            font=ctk.CTkFont(family=ff, size=t_cap, weight="bold"),
+            text_color=_THEME["muted"],
+            anchor="w",
+        )
+        self.sources_hdr.pack(fill="x", padx=12, pady=(0, 4))
+
+        for glyph, label, source_key in self._SOURCE_NAV:
+            self._build_nav_row(glyph, label, source_key)
 
         # Sync persistent theme_var (kept across _rebuild_main_ui so dialogs stay bound)
         self.theme_var.set(self._current_theme)
@@ -4903,7 +4923,7 @@ class RecallDeskApp(ctk.CTk):
         cfg = self.design
         has_count = source_key in {"Documents", "Reels & Links"}
         row = _NavRow(
-            self.sidebar,
+            self.nav_scroll,
             glyph=glyph,
             label=label,
             font_family=ff,
@@ -4914,7 +4934,7 @@ class RecallDeskApp(ctk.CTk):
             has_count=has_count,
             app=self,
         )
-        row.pack(fill="x", padx=12, pady=3)
+        row.pack(fill="x", padx=6, pady=2)
         self._nav_buttons[source_key] = row
         self._nav_meta[source_key] = (glyph, label)
         if has_count and row.count_lbl is not None:
@@ -4950,6 +4970,7 @@ class RecallDeskApp(ctk.CTk):
             self.add_cta_btn.pack(anchor="center")
             self.sources_hdr.pack_forget()
             self.import_wa_btn.set_collapsed(True)
+            self.feedback_nav_btn.set_collapsed(True)
             self.settings_btn.set_collapsed(True)
             for row in self._nav_buttons.values():
                 row.set_collapsed(True)
@@ -4963,8 +4984,9 @@ class RecallDeskApp(ctk.CTk):
             self.add_cta_btn.pack(fill="x")
             if not self.sources_hdr.winfo_manager():
                 first_source_row = self._nav_buttons["YouTube"]
-                self.sources_hdr.pack(fill="x", padx=16, pady=(0, 6), before=first_source_row)
+                self.sources_hdr.pack(fill="x", padx=12, pady=(0, 4), before=first_source_row)
             self.import_wa_btn.set_collapsed(False)
+            self.feedback_nav_btn.set_collapsed(False)
             self.settings_btn.set_collapsed(False)
             for row in self._nav_buttons.values():
                 row.set_collapsed(False)

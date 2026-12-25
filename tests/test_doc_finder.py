@@ -2287,6 +2287,40 @@ def test_bridge_login_hardening_and_lock_preservation(tmp_path: Path):
         srv.stop()
 
 
+def test_sidebar_footer_visibility_and_collapse_sync(tmp_path: Path):
+    from doc_finder.auth import create_local_account
+    from doc_finder.database import DocumentDatabase
+    from doc_finder.ui import RecallDeskApp
+
+    db = DocumentDatabase(tmp_path / "sidebar.db")
+    create_local_account(db, "uidesigner", "pass1234", keep_signed_in=True)
+    app = RecallDeskApp(db, allow_background_handover=False)
+    try:
+        app.geometry("1360x680")
+        app.update()
+        # Even at compact 680px height, Settings & Feedback buttons must fit inside sidebar without bottom clipping
+        sb_bottom = app.sidebar.winfo_rooty() + app.sidebar.winfo_height()
+        st_bottom = app.settings_btn.winfo_rooty() + app.settings_btn.winfo_height()
+        fb_bottom = app.feedback_nav_btn.winfo_rooty() + app.feedback_nav_btn.winfo_height()
+        assert st_bottom <= sb_bottom + 2
+        assert fb_bottom <= st_bottom
+        assert app.settings_btn.winfo_height() >= 30
+
+        # Collapsing & expanding sidebar must keep feedback_nav_btn synced with sidebar state
+        was_collapsed = app._sidebar_collapsed
+        app.toggle_sidebar()
+        app.update_idletasks()
+        assert app._sidebar_collapsed is (not was_collapsed)
+        assert app.feedback_nav_btn._collapsed is app._sidebar_collapsed
+        app.toggle_sidebar()
+        app.update_idletasks()
+        assert app._sidebar_collapsed is was_collapsed
+        assert app.feedback_nav_btn._collapsed is was_collapsed
+    finally:
+        app._on_close()
+
+
+
 
 
 
