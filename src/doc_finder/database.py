@@ -166,6 +166,20 @@ class DocumentDatabase:
                     value TEXT NOT NULL
                 );
 
+                CREATE TABLE IF NOT EXISTS users (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    login_id TEXT NOT NULL UNIQUE,
+                    display_name TEXT NOT NULL DEFAULT '',
+                    salt_b64 TEXT NOT NULL,
+                    password_hash_b64 TEXT NOT NULL,
+                    recovery_salt_b64 TEXT NOT NULL,
+                    recovery_hash_b64 TEXT NOT NULL,
+                    iterations INTEGER NOT NULL DEFAULT 200000,
+                    credential_version INTEGER NOT NULL DEFAULT 1,
+                    created_utc TEXT NOT NULL,
+                    updated_utc TEXT NOT NULL
+                );
+
                 CREATE TABLE IF NOT EXISTS mobile_items (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     device_id TEXT NOT NULL,

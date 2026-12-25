@@ -2014,6 +2014,284 @@ def test_media_preview_images_videos_and_pdf_thumbnails(tmp_path: Path) -> None:
     assert pdf_thumb is not None and pdf_thumb.size == (92, 108)
 
 
+def test_local_account_signup_auth_and_recovery(tmp_path: Path):
+    from doc_finder.auth import (
+        authenticate_local_account,
+        change_local_password,
+        create_local_account,
+        get_active_account,
+        normalize_login_id,
+        reset_password_with_recovery_key,
+        should_prompt_login_on_launch,
+    )
+    from doc_finder.database import DocumentDatabase
+
+    db = DocumentDatabase(tmp_path / "auth.db")
+    db.upsert_link(
+        url="https://example.com/preexisting",
+        platform="Web",
+        title="Existing Saved Item",
+        author="tester",
+        description="Preexisting link preserved across signup",
+        keywords="existing",
+        content="Preexisting body",
+    )
+
+    assert should_prompt_login_on_launch(db) == (True, False)
+    assert normalize_login_id("  Garv.Desk_01 ") == "garv.desk_01"
+
+    with pytest.raises(ValueError):
+        normalize_login_id("ab")
+    with pytest.raises(ValueError):
+        normalize_login_id("bad/id")
+    with pytest.raises(ValueError):
+        create_local_account(db, "garv_desk", "12345")
+
+    created = create_local_account(db, "Garv_Desk", "pass1234", keep_signed_in=False)
+    assert created.login_id == "garv_desk"
+    assert created.recovery_key.startswith("REC-")
+    assert len(created.recovery_key) == 23
+    assert db.get_stats()[1] == 1  # Preexisting link intact
+    assert should_prompt_login_on_launch(db) == (False, True)
+
+    ok_res = authenticate_local_account(db, "GARV_DESK", "pass1234", keep_signed_in=True)
+    assert ok_res.ok and ok_res.login_id == "garv_desk" and ok_res.credential_version == 1
+    assert ok_res.iterations == 200_000
+    assert should_prompt_login_on_launch(db) == (False, False)
+
+    active = get_active_account(db)
+    assert active is not None and active.login_id == "garv_desk"
+
+    bad_res = authenticate_local_account(db, "garv_desk", "wrongpass")
+    assert not bad_res.ok
+
+    new_ver = change_local_password(db, "garv_desk", "pass1234", "newpass56")
+    assert new_ver == 2
+    assert not authenticate_local_account(db, "garv_desk", "pass1234").ok
+
+    reset = reset_password_with_recovery_key(db, "garv_desk", created.recovery_key, "recovered78")
+    assert reset.credential_version == 3
+    assert reset.recovery_key != created.recovery_key
+    assert authenticate_local_account(db, "garv_desk", "recovered78").ok
+    assert not authenticate_local_account(db, "garv_desk", "newpass56").ok
+
+
+def test_bridge_login_requires_token_and_rate_limits(tmp_path: Path):
+    import json
+    import urllib.error
+    import urllib.request
+    from doc_finder.auth import create_local_account
+    from doc_finder.database import DocumentDatabase
+    from doc_finder.share_server import ShareServerManager
+
+    db = DocumentDatabase(tmp_path / "bridge_auth.db")
+    create_local_account(db, "friend01", "secret99")
+    token = db.get_or_create_share_token()
+    srv = ShareServerManager(db, port=0, auth_token=token)
+    assert srv.start()
+    try:
+        base = f"http://127.0.0.1:{srv.port}"
+
+        status_req = urllib.request.Request(
+            f"{base}/api/bridge/status",
+            headers={"X-RecallDesk-Token": token},
+        )
+        with urllib.request.urlopen(status_req, timeout=5) as resp:
+            status_data = json.loads(resp.read().decode("utf-8"))
+        assert status_data["owner_login_id"] == "friend01"
+        assert status_data["credential_version"] == 1
+
+        req_no_tok = urllib.request.Request(
+            f"{base}/api/bridge/login",
+            data=json.dumps({"login_id": "friend01", "password": "secret99"}).encode(),
+            headers={"Content-Type": "application/json"},
+        )
+        with pytest.raises(urllib.error.HTTPError) as exc_info:
+            urllib.request.urlopen(req_no_tok, timeout=5)
+        assert exc_info.value.code == 403
+
+        req_ok = urllib.request.Request(
+            f"{base}/api/bridge/login",
+            data=json.dumps({"login_id": "friend01", "password": "secret99"}).encode(),
+            headers={"Content-Type": "application/json", "X-RecallDesk-Token": token},
+        )
+        with urllib.request.urlopen(req_ok, timeout=5) as resp:
+            login_data = json.loads(resp.read().decode("utf-8"))
+        assert login_data["ok"] is True
+        assert login_data["login_id"] == "friend01"
+        assert login_data["iterations"] == 200_000
+        assert login_data["salt_b64"] and login_data["verifier_b64"]
+
+        for attempt in range(6):
+            r = urllib.request.Request(
+                f"{base}/api/bridge/login",
+                data=json.dumps({"login_id": "friend01", "password": "wrong"}).encode(),
+                headers={"Content-Type": "application/json", "X-RecallDesk-Token": token},
+            )
+            with pytest.raises(urllib.error.HTTPError) as err:
+                urllib.request.urlopen(r, timeout=5)
+            assert err.value.code == (429 if attempt == 5 else 401)
+    finally:
+        srv.stop()
+
+
+def test_feedback_archive_excludes_secrets(tmp_path: Path):
+    import zipfile
+    from doc_finder.auth import create_local_account
+    from doc_finder.database import DocumentDatabase
+    from doc_finder.feedback import build_feedback_text, create_feedback_archive
+
+    db = DocumentDatabase(tmp_path / "fb.db")
+    create_local_account(db, "alice", "mysecretpass")
+    tok = db.get_or_create_share_token()
+    db.upsert_link(
+        url="https://example.com/private-note",
+        platform="Web",
+        title="Private Classified Blueprint",
+        author="me",
+        description="Confidential summary should not leak",
+        keywords="private",
+        content="SECRET_BODY_CONTENT",
+    )
+
+    summary_txt = build_feedback_text(
+        db,
+        category="Sync / Reel Issue",
+        summary="Tunnel check",
+        details="Works on Wi-Fi, 5G took 8s",
+        include_diagnostics=True,
+    )
+    assert "alice" in summary_txt
+    assert "Tunnel check" in summary_txt
+    assert tok not in summary_txt
+    assert "mysecretpass" not in summary_txt
+    assert "SECRET_BODY_CONTENT" not in summary_txt
+
+    res = create_feedback_archive(
+        db,
+        category="Sync / Reel Issue",
+        summary="Tunnel check",
+        details="Works on Wi-Fi, 5G took 8s",
+        include_diagnostics=True,
+        out_dir=tmp_path / "feedback",
+    )
+    assert res.archive_path.is_file()
+    with zipfile.ZipFile(res.archive_path, "r") as zf:
+        raw = "\n".join(zf.read(n).decode("utf-8", errors="ignore") for n in zf.namelist())
+    assert "alice" in raw
+    assert "Tunnel check" in raw
+    assert tok not in raw
+    assert "mysecretpass" not in raw
+    assert "SECRET_BODY_CONTENT" not in raw
+
+
+def test_bridge_setting_lock_vs_sign_out_and_daemon_gate(tmp_path: Path):
+    from doc_finder.app import should_spawn_bridge_daemon
+    from doc_finder.auth import (
+        authenticate_local_account,
+        create_local_account,
+        lock_local_session,
+        should_prompt_login_on_launch,
+        sign_out_and_stop_sync,
+    )
+    from doc_finder.database import DocumentDatabase
+
+    db = DocumentDatabase(tmp_path / "gate.db")
+    create_local_account(db, "sarah", "pass1234", keep_signed_in=True)
+    assert should_spawn_bridge_daemon(db) is True
+
+    # Lock keeps 24h bridge daemon active while requiring sign-in on next GUI launch
+    lock_local_session(db)
+    assert should_prompt_login_on_launch(db) == (False, True)
+    assert should_spawn_bridge_daemon(db) is True
+
+    # Signing in unlocks both
+    res = authenticate_local_account(db, "sarah", "pass1234", keep_signed_in=True)
+    assert res.ok
+    assert should_prompt_login_on_launch(db) == (False, False)
+
+    # Explicit Sign Out & Stop Sync stops 24h background daemon
+    sign_out_and_stop_sync(db)
+    assert should_prompt_login_on_launch(db) == (False, True)
+    assert should_spawn_bridge_daemon(db) is False
+
+
+def test_bridge_login_hardening_and_lock_preservation(tmp_path: Path):
+    import json
+    import urllib.error
+    import urllib.request
+    from doc_finder.auth import (
+        create_local_account,
+        lock_local_session,
+        sign_out_and_stop_sync,
+    )
+    from doc_finder.database import DocumentDatabase
+    from doc_finder.share_server import ShareServerManager
+
+    db = DocumentDatabase(tmp_path / "hardened.db")
+    create_local_account(db, "friend02", "secret99")
+    token = db.get_or_create_share_token()
+    srv = ShareServerManager(db, port=0, auth_token=token)
+    assert srv.start()
+    try:
+        base = f"http://127.0.0.1:{srv.port}"
+
+        # Non-ASCII token should return 403 cleanly, never 500
+        bad_tok_req = urllib.request.Request(
+            f"{base}/api/bridge/status",
+            headers={"X-RecallDesk-Token": token},
+        )
+        # Non-dict JSON body -> 400
+        arr_req = urllib.request.Request(
+            f"{base}/api/bridge/login",
+            data=b'["not-an-object"]',
+            headers={"Content-Type": "application/json", "X-RecallDesk-Token": token},
+        )
+        with pytest.raises(urllib.error.HTTPError) as exc:
+            urllib.request.urlopen(arr_req, timeout=5)
+        assert exc.value.code == 400
+
+        # Non-ASCII token in JSON body -> 403 cleanly
+        non_ascii_req = urllib.request.Request(
+            f"{base}/api/bridge/login",
+            data=json.dumps({"token": "tökén-🔥", "login_id": "friend02", "password": "secret99"}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+        )
+        with pytest.raises(urllib.error.HTTPError) as exc:
+            urllib.request.urlopen(non_ascii_req, timeout=5)
+        assert exc.value.code == 403
+
+        # Oversized body (>32KB) -> 413
+        big_req = urllib.request.Request(
+            f"{base}/api/bridge/login",
+            data=b"{" + b" " * 40000 + b"}",
+            headers={"Content-Type": "application/json", "X-RecallDesk-Token": token},
+        )
+        with pytest.raises(urllib.error.HTTPError) as exc:
+            urllib.request.urlopen(big_req, timeout=5)
+        assert exc.value.code == 413
+
+        # Successful mobile /api/bridge/login must NOT unlock desktop session or re-enable stopped bridge
+        lock_local_session(db)
+        sign_out_and_stop_sync(db)
+        ok_req = urllib.request.Request(
+            f"{base}/api/bridge/login",
+            data=json.dumps({"login_id": "friend02", "password": "secret99"}).encode(),
+            headers={"Content-Type": "application/json", "X-RecallDesk-Token": token},
+        )
+        with urllib.request.urlopen(ok_req, timeout=5) as resp:
+            assert json.loads(resp.read().decode())["ok"] is True
+        assert db.get_setting("session_locked") == "1"
+        assert db.get_setting("bridge_stopped_by_user") == "1"
+    finally:
+        srv.stop()
+
+
+
+
+
+
+
 
 
 

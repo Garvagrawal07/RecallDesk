@@ -11,6 +11,7 @@ import time
 import urllib.request
 from pathlib import Path
 
+from doc_finder.auth import should_prompt_login_on_launch
 from doc_finder.cloud_backup import create_cloud_backup, should_run_auto_backup
 from doc_finder.database import DEFAULT_DB_PATH, DocumentDatabase
 from doc_finder.indexer import import_cloud_inbox, sync_database
@@ -67,8 +68,17 @@ def spawn_bridge_daemon(db_path: Path = DEFAULT_DB_PATH, *, delay_seconds: float
     subprocess.Popen(cmd, **kwargs)
 
 
+def should_spawn_bridge_daemon(db: DocumentDatabase) -> bool:
+    """Return True when 24h background sync daemon is enabled and not stopped via explicit Sign Out."""
+    if db.get_setting("bridge_stopped_by_user", "0") == "1":
+        return False
+    return db.get_setting("remote_tunnel_enabled", "1") != "0"
+
+
 def run_bridge_daemon(db: DocumentDatabase, *, wait_sec: float = 0.0) -> int:
     """Keep RecallDesk Bridge server, Cloudflare HTTPS tunnel, and file sync running 24/7."""
+    if db.get_setting("bridge_stopped_by_user", "0") == "1":
+        return 0
     if wait_sec > 0:
         time.sleep(min(wait_sec, 10.0))
 
@@ -202,6 +212,13 @@ def main(argv: list[str] | None = None) -> int:
             print(f"  Location: {loc}")
             print(f"  About: {res.description}")
         return 0
+
+    needs_signup, needs_signin = should_prompt_login_on_launch(db)
+    if needs_signup or needs_signin:
+        from doc_finder.ui import prompt_for_account_login
+
+        if not prompt_for_account_login(db):
+            return 0
 
     token = db.get_or_create_share_token()
     request_daemon_handover(token, DEFAULT_SHARE_PORT)

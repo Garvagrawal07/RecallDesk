@@ -24,6 +24,7 @@ from typing import Callable
 import qrcode
 from PIL import Image
 
+from doc_finder.auth import authenticate_local_account, get_active_account
 from doc_finder.database import DocumentDatabase
 from doc_finder.extractor import extract_document, is_supported_file
 from doc_finder.icon_gen import ICON_PNG_PATH
@@ -919,6 +920,8 @@ class ShareServerManager:
         self.on_handover = on_handover
         self._server: ThreadingHTTPServer | None = None
         self._thread: threading.Thread | None = None
+        self._login_lock = threading.Lock()
+        self._login_failures: dict[str, list[float]] = {}
 
     def start(self) -> bool:
         db = self.db
@@ -930,7 +933,10 @@ class ShareServerManager:
         def is_authorized(provided: str) -> bool:
             if not expected_token:
                 return True
-            return hmac.compare_digest(provided or "", expected_token)
+            return hmac.compare_digest(
+                (provided or "").encode("utf-8", errors="ignore"),
+                expected_token.encode("utf-8"),
+            )
 
         def _extract_request_token(handler_self, path: str, params: dict[str, list[str]]) -> str:
             q_tok = params.get("token", [""])[0]
@@ -1109,6 +1115,7 @@ class ShareServerManager:
                         if server_ref.tunnel_manager is not None
                         else ""
                     )
+                    acct = get_active_account(db)
                     self._send_json(200, {
                         "ok": True,
                         "pc_name": socket.gethostname(),
@@ -1118,6 +1125,8 @@ class ShareServerManager:
                         "docs_count": doc_cnt,
                         "links_count": link_cnt,
                         "phone_count": phone_cnt,
+                        "owner_login_id": acct.login_id if acct else "",
+                        "credential_version": acct.credential_version if acct else 0,
                         "server_time": time.time(),
                     })
                     return
@@ -1249,6 +1258,62 @@ class ShareServerManager:
                     self._send_json(200, {"ok": True, "message": "Handing over port to RecallDesk GUI."})
                     if server_ref.on_handover is not None:
                         threading.Thread(target=server_ref.on_handover, daemon=True).start()
+                    return
+
+                if post_path == "/api/bridge/login":
+                    if raw_len > 32_768:
+                        self._send_json(413, {"ok": False, "message": "Login payload exceeds 32 KB limit."})
+                        return
+                    raw_json = self.rfile.read(max(0, raw_len)).decode("utf-8", errors="ignore")
+                    try:
+                        payload = json.loads(raw_json or "{}")
+                    except json.JSONDecodeError:
+                        self._send_json(400, {"ok": False, "message": "Invalid JSON payload."})
+                        return
+                    if not isinstance(payload, dict):
+                        self._send_json(400, {"ok": False, "message": "JSON body must be an object."})
+                        return
+                    raw_tok_val = payload.get("token")
+                    body_tok = str(raw_tok_val if raw_tok_val is not None else (header_token or query_token or cookie_token or ""))
+                    if not is_authorized(body_tok):
+                        self._send_json(403, {"ok": False, "message": "Unauthorized: invalid RecallDesk token."})
+                        return
+
+                    client_ip = str(self.client_address[0] if self.client_address else "unknown")
+                    now_ts = time.time()
+                    with server_ref._login_lock:
+                        recent_fails = [
+                            t for t in server_ref._login_failures.get(client_ip, []) if now_ts - t < 60.0
+                        ]
+                        if len(recent_fails) >= 5:
+                            server_ref._login_failures[client_ip] = recent_fails
+                            self._send_json(429, {"ok": False, "message": "Too many failed login attempts. Try again in 60s."})
+                            return
+                        # Reserve attempt slot before PBKDF2 to prevent concurrent race bypass
+                        recent_fails.append(now_ts)
+                        server_ref._login_failures[client_ip] = recent_fails
+
+                    login_id = str(payload.get("login_id") or "")
+                    password = str(payload.get("password") or "")
+                    auth_res = authenticate_local_account(db, login_id, password, unlock_session=False)
+                    if not auth_res.ok:
+                        self._send_json(401, {"ok": False, "message": auth_res.reason})
+                        return
+
+                    with server_ref._login_lock:
+                        server_ref._login_failures.pop(client_ip, None)
+                    self._send_json(
+                        200,
+                        {
+                            "ok": True,
+                            "login_id": auth_res.login_id,
+                            "salt_b64": auth_res.salt_b64,
+                            "verifier_b64": auth_res.verifier_b64,
+                            "iterations": auth_res.iterations,
+                            "credential_version": auth_res.credential_version,
+                            "pc_name": socket.gethostname(),
+                        },
+                    )
                     return
 
                 if post_path == "/api/bridge/upload":
