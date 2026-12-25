@@ -36,9 +36,9 @@ GUIDE_HTML = r"""<!DOCTYPE html>
   .hero {
     background: linear-gradient(135deg, #0b1120 0%, #1e3a8a 100%);
     color: #f8fafc;
-    padding: 26px 28px;
+    padding: 20px 24px;
     border-radius: 12px;
-    margin-bottom: 20px;
+    margin-bottom: 14px;
   }
   .hero .badge {
     display: inline-block;
@@ -66,10 +66,10 @@ GUIDE_HTML = r"""<!DOCTYPE html>
   }
   h2 {
     color: #1e3a8a;
-    font-size: 13.5pt;
+    font-size: 13pt;
     border-bottom: 2px solid #e2e8f0;
-    padding-bottom: 4px;
-    margin: 20px 0 10px 0;
+    padding-bottom: 3px;
+    margin: 14px 0 8px 0;
     page-break-after: avoid;
   }
   h3 {
@@ -208,8 +208,6 @@ GUIDE_HTML = r"""<!DOCTYPE html>
 <div class="callout-warn">
   <strong>Important:</strong> Keep your <code>REC-XXXX-XXXX-XXXX-XXXX</code> Recovery Key safe! Because RecallDesk has no central server, it is the only way to reset a forgotten local password without losing workspace access.
 </div>
-
-<div class="page-break"></div>
 
 <h2>3. Installing &amp; Pairing RecallMobile on Android</h2>
 <ol>
