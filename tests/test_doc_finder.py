@@ -2216,6 +2216,78 @@ def test_bridge_setting_lock_vs_sign_out_and_daemon_gate(tmp_path: Path):
     assert should_spawn_bridge_daemon(db) is False
 
 
+def test_bridge_login_hardening_and_lock_preservation(tmp_path: Path):
+    import json
+    import urllib.error
+    import urllib.request
+    from doc_finder.auth import (
+        create_local_account,
+        lock_local_session,
+        sign_out_and_stop_sync,
+    )
+    from doc_finder.database import DocumentDatabase
+    from doc_finder.share_server import ShareServerManager
+
+    db = DocumentDatabase(tmp_path / "hardened.db")
+    create_local_account(db, "friend02", "secret99")
+    token = db.get_or_create_share_token()
+    srv = ShareServerManager(db, port=0, auth_token=token)
+    assert srv.start()
+    try:
+        base = f"http://127.0.0.1:{srv.port}"
+
+        # Non-ASCII token should return 403 cleanly, never 500
+        bad_tok_req = urllib.request.Request(
+            f"{base}/api/bridge/status",
+            headers={"X-RecallDesk-Token": token},
+        )
+        # Non-dict JSON body -> 400
+        arr_req = urllib.request.Request(
+            f"{base}/api/bridge/login",
+            data=b'["not-an-object"]',
+            headers={"Content-Type": "application/json", "X-RecallDesk-Token": token},
+        )
+        with pytest.raises(urllib.error.HTTPError) as exc:
+            urllib.request.urlopen(arr_req, timeout=5)
+        assert exc.value.code == 400
+
+        # Non-ASCII token in JSON body -> 403 cleanly
+        non_ascii_req = urllib.request.Request(
+            f"{base}/api/bridge/login",
+            data=json.dumps({"token": "tökén-🔥", "login_id": "friend02", "password": "secret99"}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+        )
+        with pytest.raises(urllib.error.HTTPError) as exc:
+            urllib.request.urlopen(non_ascii_req, timeout=5)
+        assert exc.value.code == 403
+
+        # Oversized body (>32KB) -> 413
+        big_req = urllib.request.Request(
+            f"{base}/api/bridge/login",
+            data=b"{" + b" " * 40000 + b"}",
+            headers={"Content-Type": "application/json", "X-RecallDesk-Token": token},
+        )
+        with pytest.raises(urllib.error.HTTPError) as exc:
+            urllib.request.urlopen(big_req, timeout=5)
+        assert exc.value.code == 413
+
+        # Successful mobile /api/bridge/login must NOT unlock desktop session or re-enable stopped bridge
+        lock_local_session(db)
+        sign_out_and_stop_sync(db)
+        ok_req = urllib.request.Request(
+            f"{base}/api/bridge/login",
+            data=json.dumps({"login_id": "friend02", "password": "secret99"}).encode(),
+            headers={"Content-Type": "application/json", "X-RecallDesk-Token": token},
+        )
+        with urllib.request.urlopen(ok_req, timeout=5) as resp:
+            assert json.loads(resp.read().decode())["ok"] is True
+        assert db.get_setting("session_locked") == "1"
+        assert db.get_setting("bridge_stopped_by_user") == "1"
+    finally:
+        srv.stop()
+
+
+
 
 
 

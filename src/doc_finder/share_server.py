@@ -933,7 +933,10 @@ class ShareServerManager:
         def is_authorized(provided: str) -> bool:
             if not expected_token:
                 return True
-            return hmac.compare_digest(provided or "", expected_token)
+            return hmac.compare_digest(
+                (provided or "").encode("utf-8", errors="ignore"),
+                expected_token.encode("utf-8"),
+            )
 
         def _extract_request_token(handler_self, path: str, params: dict[str, list[str]]) -> str:
             q_tok = params.get("token", [""])[0]
@@ -1258,12 +1261,20 @@ class ShareServerManager:
                     return
 
                 if post_path == "/api/bridge/login":
-                    raw_json = self.rfile.read(max(0, min(raw_len, 32_768))).decode("utf-8", errors="ignore")
+                    if raw_len > 32_768:
+                        self._send_json(413, {"ok": False, "message": "Login payload exceeds 32 KB limit."})
+                        return
+                    raw_json = self.rfile.read(max(0, raw_len)).decode("utf-8", errors="ignore")
                     try:
                         payload = json.loads(raw_json or "{}")
                     except json.JSONDecodeError:
-                        payload = {}
-                    body_tok = str(payload.get("token") or header_token or query_token or cookie_token or "")
+                        self._send_json(400, {"ok": False, "message": "Invalid JSON payload."})
+                        return
+                    if not isinstance(payload, dict):
+                        self._send_json(400, {"ok": False, "message": "JSON body must be an object."})
+                        return
+                    raw_tok_val = payload.get("token")
+                    body_tok = str(raw_tok_val if raw_tok_val is not None else (header_token or query_token or cookie_token or ""))
                     if not is_authorized(body_tok):
                         self._send_json(403, {"ok": False, "message": "Unauthorized: invalid RecallDesk token."})
                         return
@@ -1274,17 +1285,18 @@ class ShareServerManager:
                         recent_fails = [
                             t for t in server_ref._login_failures.get(client_ip, []) if now_ts - t < 60.0
                         ]
-                        server_ref._login_failures[client_ip] = recent_fails
                         if len(recent_fails) >= 5:
+                            server_ref._login_failures[client_ip] = recent_fails
                             self._send_json(429, {"ok": False, "message": "Too many failed login attempts. Try again in 60s."})
                             return
+                        # Reserve attempt slot before PBKDF2 to prevent concurrent race bypass
+                        recent_fails.append(now_ts)
+                        server_ref._login_failures[client_ip] = recent_fails
 
                     login_id = str(payload.get("login_id") or "")
                     password = str(payload.get("password") or "")
-                    auth_res = authenticate_local_account(db, login_id, password)
+                    auth_res = authenticate_local_account(db, login_id, password, unlock_session=False)
                     if not auth_res.ok:
-                        with server_ref._login_lock:
-                            server_ref._login_failures.setdefault(client_ip, []).append(now_ts)
                         self._send_json(401, {"ok": False, "message": auth_res.reason})
                         return
 

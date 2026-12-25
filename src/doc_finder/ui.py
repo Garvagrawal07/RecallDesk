@@ -2308,7 +2308,13 @@ class SettingsDialog(_SafeCTkToplevel):
             else "Local share server offline"
         )
         bk_dir = resolve_cloud_backup_dir(master.db)
-        bk_txt = f"Own Cloud Backup: {bk_dir}" if bk_dir else "Own Cloud Folder not selected (using local-only mode)"
+        last_iso = master.db.get_setting("last_cloud_backup_utc", "").strip()
+        last_txt = f" · Last backup: {last_iso[:16].replace('T', ' ')} UTC" if last_iso else ""
+        bk_txt = (
+            f"Own Cloud Backup: {bk_dir}{last_txt}"
+            if bk_dir
+            else f"Own Cloud Folder not selected (local-only mode){last_txt}"
+        )
         self._settings_cloud_lbl = ctk.CTkLabel(
             share_card,
             text=f"{port_txt} · {bk_txt}",
@@ -2317,19 +2323,29 @@ class SettingsDialog(_SafeCTkToplevel):
             font=ctk.CTkFont(family=ff, size=FS_UI),
             text_color=_THEME["text"],
         )
-        self._settings_cloud_lbl.pack(anchor="w", padx=16, pady=(0, 10))
+        self._settings_cloud_lbl.pack(anchor="w", padx=16, pady=(0, 8))
+        self._settings_backup_var = ctk.BooleanVar(value=(master.db.get_setting("cloud_backup_enabled", "1") != "0"))
+        ctk.CTkSwitch(
+            share_card,
+            text="Enable Automatic Own-Cloud Backups",
+            font=ctk.CTkFont(family=ff, size=FS_CAPTION),
+            text_color=_THEME["text"],
+            progress_color=_THEME["primary"],
+            variable=self._settings_backup_var,
+            command=self._toggle_own_cloud_backup,
+        ).pack(anchor="w", padx=16, pady=(0, 10))
         share_btns = ctk.CTkFrame(share_card, fg_color="transparent")
         share_btns.pack(anchor="w", padx=16, pady=(0, 14))
         ctk.CTkButton(
             share_btns,
-            text="Phone & Sync Setup…",
+            text="Phone & Sync…",
             height=34,
             corner_radius=10,
             fg_color="transparent",
             border_width=1,
             border_color=_THEME["border"],
             text_color=_THEME["text"],
-            font=ctk.CTkFont(family=ff, size=FS_UI),
+            font=ctk.CTkFont(family=ff, size=FS_CAPTION),
             command=lambda: [self.destroy(), master._open_share_dialog()],
         ).pack(side="left", padx=(0, 6))
         ctk.CTkButton(
@@ -2341,8 +2357,20 @@ class SettingsDialog(_SafeCTkToplevel):
             border_width=1,
             border_color=_THEME["border"],
             text_color=_THEME["text"],
-            font=ctk.CTkFont(family=ff, size=FS_UI),
+            font=ctk.CTkFont(family=ff, size=FS_CAPTION),
             command=self._choose_own_cloud_folder,
+        ).pack(side="left", padx=(0, 6))
+        ctk.CTkButton(
+            share_btns,
+            text="Restore…",
+            height=34,
+            corner_radius=10,
+            fg_color="transparent",
+            border_width=1,
+            border_color=_THEME["border"],
+            text_color=_THEME["text"],
+            font=ctk.CTkFont(family=ff, size=FS_CAPTION),
+            command=self._restore_own_cloud_backup,
         ).pack(side="left", padx=(0, 6))
         ctk.CTkButton(
             share_btns,
@@ -2352,7 +2380,7 @@ class SettingsDialog(_SafeCTkToplevel):
             fg_color=_THEME["primary"],
             hover_color=_THEME["primary_hover"],
             text_color="#FFFFFF",
-            font=ctk.CTkFont(family=ff, size=FS_UI),
+            font=ctk.CTkFont(family=ff, size=FS_CAPTION, weight="bold"),
             command=lambda: [master._trigger_cloud_backup_async(), self.destroy()],
         ).pack(side="left")
 
@@ -2394,9 +2422,41 @@ class SettingsDialog(_SafeCTkToplevel):
             return
         self.master_app.db.set_setting("cloud_backup_dir", chosen)
         self.master_app.db.set_setting("cloud_backup_enabled", "1")
+        if hasattr(self, "_settings_backup_var"):
+            self._settings_backup_var.set(True)
         if hasattr(self, "_settings_cloud_lbl"):
             self._settings_cloud_lbl.configure(text=f"Own Cloud Backup Folder set to: {chosen}")
         self.master_app._show_saved_popup("Own Cloud Folder", Path(chosen).name or chosen)
+
+    def _toggle_own_cloud_backup(self) -> None:
+        enabled = bool(self._settings_backup_var.get())
+        self.master_app.db.set_setting("cloud_backup_enabled", "1" if enabled else "0")
+        bk_dir = resolve_cloud_backup_dir(self.master_app.db)
+        if hasattr(self, "_settings_cloud_lbl"):
+            self._settings_cloud_lbl.configure(
+                text=(f"Own Cloud Backup enabled ({bk_dir or 'auto'})" if enabled else "Own Cloud Backups paused")
+            )
+
+    def _restore_own_cloud_backup(self) -> None:
+        initial = str(resolve_cloud_backup_dir(self.master_app.db) or get_default_cloud_backup_dir() or Path.home())
+        chosen = filedialog.askopenfilename(
+            parent=self,
+            initialdir=initial,
+            title="Select RecallDesk Backup Archive",
+            filetypes=[("RecallDesk Backup", f"{BACKUP_GLOB} *.zip *.db"), ("All files", "*.*")],
+        )
+        if not chosen:
+            return
+        if not messagebox.askyesno(
+            "Restore RecallDesk Backup?",
+            f"Restore database & mobile notes from:\n{Path(chosen).name}\n\nA local safety snapshot will be saved first.",
+            parent=self,
+        ):
+            return
+        res = restore_cloud_backup(self.master_app.db, Path(chosen))
+        self.master_app._refresh_categories()
+        self.master_app._run_search(force=True)
+        self.master_app._show_saved_popup("Restored Backup", f"{res.doc_count} docs, {res.link_count} links")
 
     def _open_change_password(self) -> None:
         acct = get_active_account(self.master_app.db)
@@ -6281,7 +6341,7 @@ class RecallDeskApp(ctk.CTk):
             self.deiconify()
             self.focus_force()
             return
-        self._allow_background_handover = False
+        # Locking preserves _allow_background_handover (bridge_stopped_by_user remains "0") so 24h sync stays active
         self._on_close()
 
     def _open_folders_dialog(self) -> None:

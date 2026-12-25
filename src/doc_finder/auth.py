@@ -212,8 +212,9 @@ def authenticate_local_account(
     password: str,
     *,
     keep_signed_in: bool | None = None,
+    unlock_session: bool = True,
 ) -> AccountAuthResult:
-    """Verify credentials in constant time and optionally update session persistence settings."""
+    """Verify credentials in constant time and optionally update session lock/persistence flags."""
     try:
         norm_id = normalize_login_id(login_id)
     except ValueError as exc:
@@ -234,10 +235,11 @@ def authenticate_local_account(
     if not hmac.compare_digest(candidate, expected_hash):
         return AccountAuthResult(False, "Invalid Login ID or password.")
 
-    if keep_signed_in is not None:
-        db.set_setting("keep_signed_in", "1" if keep_signed_in else "0")
-    db.set_setting("session_locked", "0")
-    db.set_setting("bridge_stopped_by_user", "0")
+    if unlock_session:
+        if keep_signed_in is not None:
+            db.set_setting("keep_signed_in", "1" if keep_signed_in else "0")
+        db.set_setting("session_locked", "0")
+        db.set_setting("bridge_stopped_by_user", "0")
     return AccountAuthResult(
         ok=True,
         reason="Signed in.",
@@ -256,7 +258,7 @@ def change_local_password(
     new_password: str,
 ) -> int:
     """Verify current password, rotate salt/hash, bump credential_version, and return new version."""
-    auth = authenticate_local_account(db, login_id, current_password)
+    auth = authenticate_local_account(db, login_id, current_password, unlock_session=False)
     if not auth.ok:
         raise ValueError("Current password is incorrect.")
     new_pw = validate_password(new_password)
@@ -345,7 +347,7 @@ def reset_password_with_recovery_key(
 
 def regenerate_recovery_key(db: DocumentDatabase, login_id: str, current_password: str) -> str:
     """Issue a fresh one-time Recovery Key after verifying the current password."""
-    auth = authenticate_local_account(db, login_id, current_password)
+    auth = authenticate_local_account(db, login_id, current_password, unlock_session=False)
     if not auth.ok:
         raise ValueError("Current password is incorrect.")
     new_rec = _generate_recovery_key()
